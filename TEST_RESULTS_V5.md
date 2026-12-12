@@ -1,18 +1,26 @@
-# THEOS SR 5.0.2 • Release checks
+# THEOS SR 5.1.0 • Release checks
 
 12 December 2026
 
-## Default language in 5.0.2
+## What was checked for 5.1.0
+
+- Offline build and web bundle verification. Run the commands in README.md to repeat the Node checks. The 5.1.0 suite has 66 tests including all 511 nonempty three-by-three masks, isolated pixels, holes, raw zero DN across bands, NIR-only pixels, tagged NoData, custom mask fill, cancellation, and classic/BigTIFF streamed round-trips.
+- In Chromium, the local footprint dialog processed two synthetic sparse four-band UInt16 BigTIFFs of 4,969,152,960 and 10,000,004,096 bytes, including data beyond 32-bit file offsets. Both yielded the expected 200 valid pixels, or 0.000050 km² at 0.5 m. Checked multi-file export, stopping, the full-image Prepare shortcut and transfer to Coverage. The larger test exceeds the service's decimal 10 GB cap and was only a local reader test.
+- A separate synthetic before/after pair had 4,295,636 and 17,182,582 valid pixels. Rasterizing each exported WGS84 footprint back with GDAL to the matching projected source grid produced zero differing cells in both cases. Scanned the post-SR file in Quality and confirmed the same inventory. Scoring windows covered 4,200,656 distinct valid pixels. Confirmed CSV, audit JSON, Thai HTML report, registration, comparison and mobile layout.
+- Streamed a 4,968,767,256-byte BigTIFF output via the Node writer and reopened it. Tested a 583,201,496-byte TIFF through Chromium using a browser filesystem handle in place of an interactive OS picker. Reopened the result and exported GeoJSON with 200 valid pixels. The OS picker and permission dialogs themselves require local verification.
+- Tested the Drive catalogue against simulated responses, including file access denial, sidecar previews and relinking. No files were uploaded to a provider. No live Google sign-in, NaraSpace processing, actual quota usage, or production deployment was performed. These synthetic data checks do not certify an individual image or establish a general file-size guarantee. Complex boundaries, unsupported internal masks or very large source blocks may require preprocessing.
+
+## Prior checks for 5.0.2
 
 Both the normal site and the standalone build opened in English in Chromium with the browser locale set to th-TH. Tested a clean launch, a stored Thai preference, a new tab, a reload, disabled local storage, switching EN and TH across tabs in the portal, and opening the English manual. The separate report language stayed unchanged on UI language changes. A previously selected light theme was preserved.
 
-## Automated suite
+### Previous automated suite
 
 Run `python build_static.py`, `python build_single.py`, `node --check assets/app.js` and `node --test tests/*.test.js` from the project root. The release run passed 59 tests, with zero skipped, failed, or cancelled (42 existing regression checks plus 11 workflow and 6 catalog checks).
 
 The checks cover AOI parsing and projection, crop and mask round-trips, TIFF sample depth, NoData, georeferencing, pixel counts, native zoom selection, report output, optional quicklooks, metric rules and trained models, settings, offline map data, registry caching, polygon operations and archive link handling.
 
-## Browser exercises
+### Previous browser exercises
 
 Chromium was used to open the packaged HTML directly and to exercise a simulated HTTPS deployment. The following checks used synthetic imagery and controlled test records.
 
@@ -39,4 +47,3 @@ Chromium was used to open the packaged HTML directly and to exercise a simulated
 - Test the published HTTPS origin with accounts that have the intended OAuth and folder permissions. Verify a small known product, a restricted file and the intended Registry update procedure. This release did not use real Drive accounts, change permissions or publish a website.
 - Review the configured pass rule against the team's approved QC protocol, compare against reference scenes, and test representative large production GeoTIFFs. These browser exercises do not certify metric equivalence or production capacity.
 - Check provider-specific mask handling and quota accounting before submitting work. The map supports planning. It cannot enforce concurrent reservations or determine a provider's actual charges.
-

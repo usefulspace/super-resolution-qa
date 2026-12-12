@@ -1729,3 +1729,26 @@ dialog.catalogLightbox {
 .imageFoot button {
   flex-shrink: 0;
 }
+#footprintDialog {width:930px;line-height:1.5;}
+#footprintDialog .sheethead,.fpFiles,.fpBottom {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#footprintDialog .sheethead h2 {margin: 3px 0 0;font-size:21px;}
+.fpKicker{font-size:10px;font-weight:700;letter-spacing:.15em;color:var(--accent)}
+.fpControls{display:grid;gap:14px;grid-template-columns:repeat(3,minmax(0,1fr));margin:16px 0 10px;}
+.fpControls label{margin:0;min-width:0}
+.fpControls select{width:100%}
+.fpSmall,.fpLead,#fpStatus,.fpCard small {color:var(--muted);display:block;}
+.fpSmall,.fpCard small {font-size:12px;}
+#fpHint {font-size:13px;line-height:1.6;}
+.fpFiles{margin:18px 0 10px}
+.fpFiles label{margin:0;}
+#fpProgress {width:100%;height:6px;accent-color:var(--accent)}
+#fpStatus{font-size:13px;overflow-wrap:anywhere;margin:12px 0}
+.fpCard{border-top:1px solid var(--line);padding:15px 0;display:grid;grid-template-columns:96px minmax(0,1fr) auto;gap:17px;align-items:center;font-size:13px;overflow-wrap:anywhere}
+.fpCard canvas,.fpError{width:96px;height:71px;background:#0b1a28;border:1px solid #264054;border-radius:8px}
+.fpError {display:grid;place-items:center;color:var(--error);font-size:21px}
+.fpValid {color:var(--accent);font-size:14px;font-weight:650;margin:4px 0}
+.fpWarn {color:var(--error)}
+.fpBottom {border-top:1px solid var(--line);padding-top:10px}
+#fpSummary{font-size:13px;font-weight:600;}
+#cropAbort {float:right;margin:5px 0 0 8px;padding:3px 10px;font-size:12px;}
+@media(max-width:780px){.fpControls{grid-template-columns:1fr;gap:6px}.fpCard{grid-template-columns:74px minmax(0,1fr);gap:10px}.fpCard .row{grid-column:2}.fpCard canvas,.fpError{width:74px;height:55px}.fpFiles,.fpFiles .row{gap:6px}}

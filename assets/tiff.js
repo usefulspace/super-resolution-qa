@@ -44,8 +44,10 @@ const NAMES = {
   34736: 'GeoDoubleParams',
   34737: 'GeoAsciiParams',
   42113: 'GDAL_NODATA',
+  340: 'SMinSampleValue',
+  341: 'SMaxSampleValue',
 };
-const ARR = new Set([258, 273, 279, 324, 325, 338, 339, 33550, 33922, 34264, 34735, 34736]);
+const ARR = new Set([258, 273, 279, 324, 325, 338, 339, 340, 341, 33550, 33922, 34264, 34735, 34736]);
 export function lzw(input, expected) {
   let pos = 0,
     bits = 9,
@@ -235,7 +237,8 @@ export async function fromBlob(blob, options = {}) {
         3076: 'ProjLinearUnitsGeoKey',
       };
     for (let i = 4; i + 3 < gd.length; i += 4) if (map[gd[i]] && gd[i + 1] === 0) geo[map[gd[i]]] = gd[i + 3];
-    let cache = new Map();
+    let cache = new Map(),
+      cacheBytes = 0;
     async function tile(tx, ty, band) {
       let idx = ty * nx + tx + (planar === 2 ? band * nx * ny : 0);
       if (cache.has(idx)) return cache.get(idx);
@@ -252,12 +255,22 @@ export async function fromBlob(blob, options = {}) {
       )
         throw Error('BLOCK');
       if (expected > 256 * 1024 ** 2) throw Error('TIFF strip/tile exceeds browser safety limit');
+      if (
+        !Number.isSafeInteger(expected) ||
+        !Number.isSafeInteger(offsets[idx]) ||
+        offsets[idx] < 1 ||
+        !Number.isSafeInteger(counts[idx]) ||
+        counts[idx] < 1 ||
+        counts[idx] > 268435456 ||
+        offsets[idx] + counts[idx] > blob.size
+      )
+        throw Error('Invalid or oversized TIFF block');
       let bytes = new Uint8Array(await blob.slice(offsets[idx], offsets[idx] + counts[idx]).arrayBuffer()),
         compression = fd.Compression || 1;
       if (compression === 5) bytes = lzw(bytes, expected);
       else if (compression === 8 || compression === 32946) {
         const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
-        if (options.preview) {
+        {
           const reader = stream.getReader(),
             out = new Uint8Array(expected);
           let pos = 0;
@@ -272,7 +285,7 @@ export async function fromBlob(blob, options = {}) {
             pos += value.length;
           }
           bytes = out.subarray(0, pos);
-        } else bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+        }
       } else if (compression === 32773) {
         let out = new Uint8Array(expected),
           i = 0,
@@ -306,15 +319,23 @@ export async function fromBlob(blob, options = {}) {
       for (let i = 0; i < data.length; i++)
         data[i] = b === 1 ? dv.getUint8(i) : fmt[0] === 2 ? dv.getInt16(i * 2, le) : dv.getUint16(i * 2, le);
       if (fd.Predictor === 2) {
-        for (let y = 0; y < bh; y++)
-          for (let i = c; i < tw * c; i++) data[y * tw * c + i] += data[y * tw * c + i - c];
+        for (let y = 0; y < bh; y++) for (let i = c; i < tw * c; i++) data[y * tw * c + i] += data[y * tw * c + i - c];
       } else if ((fd.Predictor || 1) !== 1) throw Error('Unsupported TIFF predictor');
-      if (cache.size >= (options.preview ? 1 : 16)) cache.delete(cache.keys().next().value);
+      while (
+        cache.size &&
+        (cache.size >= (options.preview ? 1 : 128) || cacheBytes + data.byteLength > 48 * 1024 ** 2)
+      ) {
+        const old = cache.keys().next().value;
+        cacheBytes -= cache.get(old).byteLength;
+        cache.delete(old);
+      }
+      cacheBytes += data.byteLength;
       cache.set(idx, data);
       return data;
     }
     return {
       littleEndian: le,
+      bigTIFF: big,
       getWidth: () => w,
       getHeight: () => h,
       getSamplesPerPixel: () => n,
@@ -339,6 +360,78 @@ export async function fromBlob(blob, options = {}) {
         if (b === 1 && fmt[0] === 2) throw Error('Signed 8-bit TIFF unsupported');
         let [x0, y0, x1, y1] = window;
         if (x0 < 0 || y0 < 0 || x1 > w || y1 > h || x1 <= x0 || y1 <= y0) throw Error('Invalid raster window');
+        if (
+          ![width, height, n, tw, th, w, h].every((v) => Number.isSafeInteger(v) && v > 0) ||
+          !window.every(Number.isInteger) ||
+          samples.some((v) => !Number.isInteger(v) || v < 0 || v >= n)
+        )
+          throw Error('Invalid TIFF dimensions or band selection');
+        const Typed = b === 1 ? Uint8Array : fmt[0] === 2 ? Int16Array : Uint16Array;
+        // Coalesce consecutive raw strips, including one-row THEOS products. Read subsets
+        // of long uncompressed strips without allocating their full decoded size.
+        if (
+          !options.preview &&
+          !tiled &&
+          planar === 1 &&
+          (fd.Compression ?? 1) === 1 &&
+          (fd.Predictor ?? 1) === 1 &&
+          (b === 1 || le === (new Uint8Array(Uint16Array.of(1).buffer)[0] === 1))
+        ) {
+          const rowBytes = w * n * b,
+            rowSize = width * n * b,
+            all = samples.length === n && samples.every((v, i) => v === i);
+          const native = width === x1 - x0 && height === y1 - y0;
+          const aligned = all && native && x0 === 0 && width === w;
+          let dest = null;
+          const lineAt = (sy) => {
+            const id = Math.floor(sy / th),
+              offset = offsets[id],
+              size = counts[id],
+              rel = (sy % th) * rowBytes;
+            if (
+              !Number.isSafeInteger(offset) ||
+              offset < 1 ||
+              !Number.isSafeInteger(size) ||
+              rel + rowBytes > size ||
+              offset + size > blob.size
+            )
+              throw Error('Invalid TIFF strip bounds');
+            return offset + rel;
+          };
+          for (let dy = 0; dy < height; ) {
+            const sy = y0 + Math.floor(((dy + 0.5) * (y1 - y0)) / height);
+            let first = lineAt(sy) + x0 * n * b,
+              last = first + (x1 - x0) * n * b,
+              rows = 1;
+            if (native && (width * 3 >= w || w <= 4096)) {
+              while (
+                dy + rows < height &&
+                last + rowBytes - first <= 16 * 1024 ** 2 &&
+                lineAt(sy + rows) + x0 * n * b === first + rows * rowBytes
+              ) {
+                last += rowBytes;
+                rows++;
+              }
+            }
+            const block = new Typed((await buf(first, last - first)).buffer);
+            if (block.byteLength !== last - first) throw Error('Truncated TIFF strip');
+            if (aligned && dy === 0 && rows === height) return block;
+            dest ??= new Typed(width * height * samples.length);
+            for (let q = 0; q < rows; q++) {
+              const base = q * w * n,
+                target = (dy + q) * width * samples.length;
+              if (native && all) dest.set(block.subarray(base, base + rowSize / b), target);
+              else
+                for (let i = 0; i < width; i++) {
+                  const k = base + Math.floor(((i + 0.5) * (x1 - x0)) / width) * n;
+                  for (let j = 0; j < samples.length; j++)
+                    dest[target + i * samples.length + j] = block[k + samples[j]];
+                }
+            }
+            dy += rows;
+          }
+          return dest;
+        }
         let out =
           b === 1
             ? new Uint8Array(width * height * samples.length)

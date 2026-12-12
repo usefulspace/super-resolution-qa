@@ -1,5 +1,12 @@
 // Bilingual, local contextual help. No changes to calculation or input values.
 export const parameterHints={
+fpNoData:["THEOS excludes a pixel when all data bands are zero, including NIR. An explicit nonzero NoData tag takes priority. File tags only keeps untagged zeros.","THEOS ตัดพิกเซลที่ทุกแบนด์รวม NIR เป็นศูนย์ ถ้าไฟล์กำหนด NoData ค่าอื่นจะใช้ค่าที่กำหนดก่อน เลือกเฉพาะค่าที่ระบุในไฟล์เพื่อเก็บศูนย์ที่ไม่มีแท็ก"],
+cropNoDataRule:["THEOS excludes a pixel when all data bands are zero, including NIR. An explicit nonzero NoData tag takes priority. File tags only keeps untagged zeros.","THEOS ตัดพิกเซลที่ทุกแบนด์รวม NIR เป็นศูนย์ ถ้าไฟล์กำหนด NoData ค่าอื่นจะใช้ค่าที่กำหนดก่อน เลือกเฉพาะค่าที่ระบุในไฟล์เพื่อเก็บศูนย์ที่ไม่มีแท็ก"],
+qcNoDataRule:["THEOS excludes a pixel when all data bands are zero, including NIR. An explicit nonzero NoData tag takes priority. File tags only keeps untagged zeros.","THEOS ตัดพิกเซลที่ทุกแบนด์รวม NIR เป็นศูนย์ ถ้าไฟล์กำหนด NoData ค่าอื่นจะใช้ค่าที่กำหนดก่อน เลือกเฉพาะค่าที่ระบุในไฟล์เพื่อเก็บศูนย์ที่ไม่มีแท็ก"],
+
+fpKind:['Full scan traces valid pixel edges. Fast bounds reads the corners for planning only.','สแกนเต็มภาพเพื่อตัดขอบดำ กรอบด่วนใช้วางแผนและรวมพื้นที่ไม่มีข้อมูล'],
+fpRole:['Source creates a Reserved draft. SR output creates a Pending QC draft linked by filename.','ภาพต้นฉบับสร้างร่างจองพื้นที่ ผลลัพธ์ SR สร้างร่างรอตรวจ QC พร้อมชื่อไฟล์ในคลัง'],
+
 budget:["Optional area budget to compare against the per-job sum. Local only.","ใส่โควตาพื้นที่เพื่อเทียบกับผลรวมรายงาน เก็บเฉพาะในหน้าต่างนี้"],
 pickFilter:["Search files listed directly inside the connected Archive folder.","ค้นหาเฉพาะไฟล์ที่อยู่ในโฟลเดอร์ Archive ที่เชื่อมต่อ"],
 driveClient:["Google Cloud OAuth web client ID, not a secret.", "OAuth client ID จาก Google Cloud ไม่ใช่รหัสลับ"],

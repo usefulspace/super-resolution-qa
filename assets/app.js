@@ -45,8 +45,10 @@ const NAMES = {
   34736: 'GeoDoubleParams',
   34737: 'GeoAsciiParams',
   42113: 'GDAL_NODATA',
+  340: 'SMinSampleValue',
+  341: 'SMaxSampleValue',
 };
-const ARR = new Set([258, 273, 279, 324, 325, 338, 339, 33550, 33922, 34264, 34735, 34736]);
+const ARR = new Set([258, 273, 279, 324, 325, 338, 339, 340, 341, 33550, 33922, 34264, 34735, 34736]);
 function lzw(input, expected) {
   let pos = 0,
     bits = 9,
@@ -236,7 +238,8 @@ async function fromBlob(blob, options = {}) {
         3076: 'ProjLinearUnitsGeoKey',
       };
     for (let i = 4; i + 3 < gd.length; i += 4) if (map[gd[i]] && gd[i + 1] === 0) geo[map[gd[i]]] = gd[i + 3];
-    let cache = new Map();
+    let cache = new Map(),
+      cacheBytes = 0;
     async function tile(tx, ty, band) {
       let idx = ty * nx + tx + (planar === 2 ? band * nx * ny : 0);
       if (cache.has(idx)) return cache.get(idx);
@@ -253,12 +256,22 @@ async function fromBlob(blob, options = {}) {
       )
         throw Error('BLOCK');
       if (expected > 256 * 1024 ** 2) throw Error('TIFF strip/tile exceeds browser safety limit');
+      if (
+        !Number.isSafeInteger(expected) ||
+        !Number.isSafeInteger(offsets[idx]) ||
+        offsets[idx] < 1 ||
+        !Number.isSafeInteger(counts[idx]) ||
+        counts[idx] < 1 ||
+        counts[idx] > 268435456 ||
+        offsets[idx] + counts[idx] > blob.size
+      )
+        throw Error('Invalid or oversized TIFF block');
       let bytes = new Uint8Array(await blob.slice(offsets[idx], offsets[idx] + counts[idx]).arrayBuffer()),
         compression = fd.Compression || 1;
       if (compression === 5) bytes = lzw(bytes, expected);
       else if (compression === 8 || compression === 32946) {
         const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
-        if (options.preview) {
+        {
           const reader = stream.getReader(),
             out = new Uint8Array(expected);
           let pos = 0;
@@ -273,7 +286,7 @@ async function fromBlob(blob, options = {}) {
             pos += value.length;
           }
           bytes = out.subarray(0, pos);
-        } else bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+        }
       } else if (compression === 32773) {
         let out = new Uint8Array(expected),
           i = 0,
@@ -307,15 +320,23 @@ async function fromBlob(blob, options = {}) {
       for (let i = 0; i < data.length; i++)
         data[i] = b === 1 ? dv.getUint8(i) : fmt[0] === 2 ? dv.getInt16(i * 2, le) : dv.getUint16(i * 2, le);
       if (fd.Predictor === 2) {
-        for (let y = 0; y < bh; y++)
-          for (let i = c; i < tw * c; i++) data[y * tw * c + i] += data[y * tw * c + i - c];
+        for (let y = 0; y < bh; y++) for (let i = c; i < tw * c; i++) data[y * tw * c + i] += data[y * tw * c + i - c];
       } else if ((fd.Predictor || 1) !== 1) throw Error('Unsupported TIFF predictor');
-      if (cache.size >= (options.preview ? 1 : 16)) cache.delete(cache.keys().next().value);
+      while (
+        cache.size &&
+        (cache.size >= (options.preview ? 1 : 128) || cacheBytes + data.byteLength > 48 * 1024 ** 2)
+      ) {
+        const old = cache.keys().next().value;
+        cacheBytes -= cache.get(old).byteLength;
+        cache.delete(old);
+      }
+      cacheBytes += data.byteLength;
       cache.set(idx, data);
       return data;
     }
     return {
       littleEndian: le,
+      bigTIFF: big,
       getWidth: () => w,
       getHeight: () => h,
       getSamplesPerPixel: () => n,
@@ -340,6 +361,78 @@ async function fromBlob(blob, options = {}) {
         if (b === 1 && fmt[0] === 2) throw Error('Signed 8-bit TIFF unsupported');
         let [x0, y0, x1, y1] = window;
         if (x0 < 0 || y0 < 0 || x1 > w || y1 > h || x1 <= x0 || y1 <= y0) throw Error('Invalid raster window');
+        if (
+          ![width, height, n, tw, th, w, h].every((v) => Number.isSafeInteger(v) && v > 0) ||
+          !window.every(Number.isInteger) ||
+          samples.some((v) => !Number.isInteger(v) || v < 0 || v >= n)
+        )
+          throw Error('Invalid TIFF dimensions or band selection');
+        const Typed = b === 1 ? Uint8Array : fmt[0] === 2 ? Int16Array : Uint16Array;
+        // Coalesce consecutive raw strips, including one-row THEOS products. Read subsets
+        // of long uncompressed strips without allocating their full decoded size.
+        if (
+          !options.preview &&
+          !tiled &&
+          planar === 1 &&
+          (fd.Compression ?? 1) === 1 &&
+          (fd.Predictor ?? 1) === 1 &&
+          (b === 1 || le === (new Uint8Array(Uint16Array.of(1).buffer)[0] === 1))
+        ) {
+          const rowBytes = w * n * b,
+            rowSize = width * n * b,
+            all = samples.length === n && samples.every((v, i) => v === i);
+          const native = width === x1 - x0 && height === y1 - y0;
+          const aligned = all && native && x0 === 0 && width === w;
+          let dest = null;
+          const lineAt = (sy) => {
+            const id = Math.floor(sy / th),
+              offset = offsets[id],
+              size = counts[id],
+              rel = (sy % th) * rowBytes;
+            if (
+              !Number.isSafeInteger(offset) ||
+              offset < 1 ||
+              !Number.isSafeInteger(size) ||
+              rel + rowBytes > size ||
+              offset + size > blob.size
+            )
+              throw Error('Invalid TIFF strip bounds');
+            return offset + rel;
+          };
+          for (let dy = 0; dy < height; ) {
+            const sy = y0 + Math.floor(((dy + 0.5) * (y1 - y0)) / height);
+            let first = lineAt(sy) + x0 * n * b,
+              last = first + (x1 - x0) * n * b,
+              rows = 1;
+            if (native && (width * 3 >= w || w <= 4096)) {
+              while (
+                dy + rows < height &&
+                last + rowBytes - first <= 16 * 1024 ** 2 &&
+                lineAt(sy + rows) + x0 * n * b === first + rows * rowBytes
+              ) {
+                last += rowBytes;
+                rows++;
+              }
+            }
+            const block = new Typed((await buf(first, last - first)).buffer);
+            if (block.byteLength !== last - first) throw Error('Truncated TIFF strip');
+            if (aligned && dy === 0 && rows === height) return block;
+            dest ??= new Typed(width * height * samples.length);
+            for (let q = 0; q < rows; q++) {
+              const base = q * w * n,
+                target = (dy + q) * width * samples.length;
+              if (native && all) dest.set(block.subarray(base, base + rowSize / b), target);
+              else
+                for (let i = 0; i < width; i++) {
+                  const k = base + Math.floor(((i + 0.5) * (x1 - x0)) / width) * n;
+                  for (let j = 0; j < samples.length; j++)
+                    dest[target + i * samples.length + j] = block[k + samples[j]];
+                }
+            }
+            dy += rows;
+          }
+          return dest;
+        }
         let out =
           b === 1
             ? new Uint8Array(width * height * samples.length)
@@ -417,53 +510,416 @@ function validPolygon(p){
  for(let i=0;i<p.length;i++)for(let j=i+1;j<p.length;j++){if(j===i+1||(i===0&&j===p.length-1))continue;let a=p[i],b=p[(i+1)%p.length],c=p[j],d=p[(j+1)%p.length],u=orient(a,b,c),v=orient(a,b,d),w=orient(c,d,a),z=orient(c,d,b);if((u*v<0&&w*z<0)||(!u&&on(a,b,c))||(!v&&on(a,b,d))||(!w&&on(c,d,a))||(!z&&on(c,d,b)))return false}return true;
 }
 
-
-
-const TIFF=/\.tiff?$/i;
-async function openRaster(file){if(TIFF.test(file.name)){let t=await fromBlob(file),im=await t.getImage();let hasInternalMask=false;for(let i=1;i<await t.getImageCount();i++){if((await t.getImage(i)).getFileDirectory().NewSubfileType&4)hasInternalMask=true}return {im,hasInternalMask,w:im.getWidth(),h:im.getHeight(),n:im.getSamplesPerPixel(),fd:im.getFileDirectory(),geo:im.getGeoKeys(),file}}let bitmap=await createImageBitmap(file);return {bitmap,w:bitmap.width,h:bitmap.height,n:3,file}}
-async function read(r,x,y,w,h,bands,width=w,height=h){
- if(r.im)return await r.im.readRasters({window:[x,y,x+w,y+h],samples:bands,interleave:true,width,height,resampleMethod:'nearest'});
- let c=new OffscreenCanvas(width,height),ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(r.bitmap,x,y,w,h,0,0,width,height);let a=ctx.getImageData(0,0,width,height).data,o=new Uint8Array(width*height*bands.length);for(let i=0;i<width*height;i++)for(let j=0;j<bands.length;j++)o[i*bands.length+j]=a[i*4+bands[j]];return o
+// A DN is a raw sample. Never infer the mask from preview colour, stretch or only the displayed RGB.
+function validityPolicy(r, mode = r.noDataMode || 'theos') {
+  const extra = Array.from(r.fd?.ExtraSamples || []);
+  const alpha = extra.findIndex((v) => v === 1 || v === 2);
+  const ai = alpha < 0 ? -1 : r.n - extra.length + alpha;
+  if (alpha >= 0 && (ai < 0 || r.n < 2)) throw Error('Invalid alpha band');
+  const nd = r.im?.getGDALNoData?.() ?? null;
+  if (r.fd?.GDAL_NODATA !== undefined && (nd === null || (Number.isNaN(nd) && !/nan/i.test(String(r.fd.GDAL_NODATA)))))
+    throw Error('Unrecognized NoData');
+  // A nonzero sentinel prescribed by the product takes priority.
+  const zero = mode === 'theos' && (nd === null || nd === 0);
+  const rule = r.bitmap
+    ? 'bitmap-alpha'
+    : zero
+      ? 'all-data-bands-zero'
+      : nd === null
+        ? 'metadata-only'
+        : 'any-band-equals-' + nd;
+  return { nd, ai, zero, rule, mode };
 }
-function geoInfo(r){let f=r.fd||{},g=r.geo||{},scale=f.ModelPixelScale,trans=f.ModelTransformation,area=trans?Math.abs(trans[0]*trans[5]-trans[1]*trans[4]):scale?Math.abs(scale[0]*scale[1]):0;
- let projected=g.GTModelTypeGeoKey===1&&((g.ProjLinearUnitsGeoKey===9001)||(!g.ProjLinearUnitsGeoKey&&g.ProjectedCSTypeGeoKey>=32601&&g.ProjectedCSTypeGeoKey<=32760));
- return {area,projected,crs:g.ProjectedCSTypeGeoKey||g.GeographicTypeGeoKey||'Unknown',bits:Array.from(f.BitsPerSample||(r.bitmap?[8,8,8]:[])),format:Array.from(f.SampleFormat||[1]),alpha:Array.from(f.ExtraSamples||[]).some(v=>v===1||v===2)||!!((f.NewSubfileType||0)&4)}}
-async function preflight(r){let f=r.fd||{},g=geoInfo(r),head=new Uint8Array(await r.file.slice(0,4).arrayBuffer());return [
- ['GeoTIFF',!!r.im&&!!(f.ModelTiepoint||f.ModelTransformation)],['Little endian',head[0]===73&&head[1]===73],['Uncompressed',(f.Compression??1)===1],['Stripped',!!f.StripOffsets&&!f.TileOffsets],['Pixel-interleaved',(f.PlanarConfiguration??1)===1],['16 bit',g.bits.length>0&&g.bits.every(x=>x===16)],['No alpha/extra sample',!g.alpha],['Projected metres',g.projected],['Coverage > 1 km²',g.projected&&g.area*r.w*r.h>1e6],['File ≤ 10 GB',r.file.size<=1e10]]}
-// Classic TIFF LE writer, strip-based, 16-bit sample preservation and transformed GeoTIFF tags.
-async function cropTiff(r,x,y,w,h,onProgress=()=>{},options={}){
- if(r.hasInternalMask)throw Error('Internal TIFF mask detected. Convert to explicit NoData first.');
- let geo=geoInfo(r),f=r.fd;if(!r.im||geo.alpha||!geo.bits.length||![8,16].includes(geo.bits[0])||!geo.bits.every(b=>b===geo.bits[0])||!geo.format.every(v=>v===1||v===2)||new Set(geo.format).size>1||geo.bits[0]===8&&geo.format[0]===2)throw Error('Requires unsigned 8-bit or unsigned/signed 16-bit TIFF, without alpha.');let bit=options.outputDepth==='8'?8:options.outputDepth==='16'||options.promote16?16:geo.bits[0],bpp=bit/8,reduce=bit===8&&geo.bits[0]===16,format=reduce?1:geo.format[0];
- if(![x,y,w,h].every(Number.isInteger)||x<0||y<0||w<1||h<1||x+w>r.w||y+h>r.h)throw Error('Crop outside source.');
- if(options.naraStrict&&(!geo.projected||!geo.area||w*h*geo.area<=1e6||bit!==16))throw Error('NaraSpace requires projected metres, >1 km² and 16-bit.');
- if(w*h*r.n*bpp>512*1024**2)throw Error('Browser export safety limit: 512 MiB raw pixels. Use a smaller crop.');
- let mask=options.shape,fill=options.noData??0,maskedPixels=0,validPixels=0,originalNoData=r.im.getGDALNoData?.();if(mask&&Number.isInteger(originalNoData)&&originalNoData!==fill)throw Error('Preserve source NoData value.');if(mask&&!reduce&&(!Number.isInteger(fill)||fill<(geo.format[0]===2?-32768:0)||fill>(geo.format[0]===2?32767:2**bit-1)))throw Error('NoData outside output sample range');let reserve=reduce&&(mask||f.GDAL_NODATA!==undefined);if(reduce&&f.GDAL_NODATA!==undefined&&!Number.isFinite(originalNoData))throw Error('Cannot convert unrecognized source NoData.');let sr=Math.max(1,Math.floor(2**20/(w*r.n*bpp))),parts=[],counts=[],mins=Array(r.n).fill(Infinity),maxs=Array(r.n).fill(-Infinity);
- for(let row=0;row<h;row+=sr){let n=Math.min(sr,h-row),a=await read(r,x,y+row,w,n,Array.from({length:r.n},(_,i)=>i)),data=new Uint8Array(a.length*bpp),dv=new DataView(data.buffer),outside=false;for(let i=0;i<a.length;i++){let j=i%r.n,k=Math.floor(i/r.n);if(j===0)outside=mask&&!shapeContains(mask,x+k%w+.5,y+row+Math.floor(k/w)+.5);if(j===0){
-  if(outside)maskedPixels++;
-  else {let ok=true;for(let band=0;band<r.n;band++)if(!Number.isFinite(a[i+band])||a[i+band]===originalNoData){ok=false;break}if(ok)validPixels++}
- }if(mask&&!reduce&&!outside&&a[i]===fill&&originalNoData!==fill)throw Error('NoData value collides with an original DN inside the shape; choose a different value or export the bounding rectangle.');let v=outside?fill:a[i];if(reduce){let min=geo.format[0]===2?-32768:0;v=(outside||a[i]===originalNoData)?0:Math.round((v-min)/65535*(reserve?254:255))+(reserve?1:0);}mins[j]=Math.min(mins[j],v);maxs[j]=Math.max(maxs[j],v);if(bit===8)dv.setUint8(i,v);else if(geo.format[0]===2)dv.setInt16(i*2,v,true);else dv.setUint16(i*2,v,true)}parts.push(data);counts.push(data.byteLength);onProgress((row+n)/h)}
- if(mask&&maskedPixels===w*h)throw Error('Shape contains no pixel centres; draw a larger region.');let tags=[];let add=(tag,type,values)=>tags.push({tag,type,values:typeof values==='string'?Array.from(new TextEncoder().encode(values+'\0')):Array.from(values)});
- add(256,4,[w]);add(257,4,[h]);add(258,3,Array(r.n).fill(bit));add(259,3,[1]);let photo=f.PhotometricInterpretation===2&&r.n>=3?2:f.PhotometricInterpretation===0?0:1;if(f.PhotometricInterpretation===3)throw Error('Palette TIFF crop export requires color table support.');add(262,3,[photo]);add(273,4,counts.map(()=>0));add(277,3,[r.n]);add(278,4,[sr]);add(279,4,counts);add(284,3,[1]);add(339,3,Array(r.n).fill(format));if(r.n>(photo===2?3:1))add(338,3,Array(r.n-(photo===2?3:1)).fill(0));add(340,format===2?8:3,mins);add(341,format===2?8:3,maxs);
- if(f.ModelTransformation){let a=Array.from(f.ModelTransformation);for(let j=0;j<4;j++)a[j*4+3]+=a[j*4]*x+a[j*4+1]*y;add(34264,12,a)}else if(f.ModelPixelScale&&f.ModelTiepoint){let t=Array.from(f.ModelTiepoint);for(let j=0;j<t.length;j+=6){t[j]-=x;t[j+1]-=y}add(33550,12,f.ModelPixelScale);add(33922,12,t)}
- if(f.GeoKeyDirectory)add(34735,3,f.GeoKeyDirectory);if(f.GeoDoubleParams)add(34736,12,f.GeoDoubleParams);if(f.GeoAsciiParams)add(34737,2,typeof f.GeoAsciiParams==='string'?f.GeoAsciiParams.replace(/\0$/,''):f.GeoAsciiParams.join(''));
- if(mask||f.GDAL_NODATA!==undefined)add(42113,2,String(reduce?0:mask?fill:f.GDAL_NODATA).replace(/\0$/,''));
- // Preserve multi-band structure without declaring alpha. Vendor should confirm multi-band photometric requirements.
- tags.sort((a,b)=>a.tag-b.tag);let sizes={2:1,3:2,4:4,8:2,12:8};let off=8+2+tags.length*12+4;for(let t of tags){t.bytes=t.values.length*sizes[t.type];if(t.bytes>4){off=(off+7)&~7;t.offset=off;off+=t.bytes}}off=(off+7)&~7;let start=off;let cur=start;tags.find(t=>t.tag===273).values=counts.map(n=>{let o=cur;cur+=n;return o});if(cur>=2**32)throw Error('Classic TIFF size exceeds 4 GiB');
- let out=new Uint8Array(start),dv=new DataView(out.buffer);out[0]=73;out[1]=73;dv.setUint16(2,42,true);dv.setUint32(4,8,true);dv.setUint16(8,tags.length,true);
- tags.forEach((t,i)=>{let pos=10+12*i;dv.setUint16(pos,t.tag,true);dv.setUint16(pos+2,t.type,true);dv.setUint32(pos+4,t.values.length,true);let dest=pos+8;if(t.bytes>4){dv.setUint32(dest,t.offset,true);dest=t.offset}t.values.forEach((v,j)=>{let p=dest+j*sizes[t.type];if(t.type===2)dv.setUint8(p,v);else if(t.type===3)dv.setUint16(p,v,true);else if(t.type===8)dv.setInt16(p,v,true);else if(t.type===4)dv.setUint32(p,v,true);else dv.setFloat64(p,v,true)})});
- return {blob:new Blob([out,...parts],{type:'image/tiff'}),mins,maxs,maskedPixels,validPixels}
+function validRule(r, mode) {
+  const { nd, ai, zero } = validityPolicy(r, mode);
+  const n = r.n;
+  if (
+    zero &&
+    ai === -1 &&
+    r.fd?.BitsPerSample?.every((b) => b === 8 || b === 16) &&
+    (!r.fd.SampleFormat || r.fd.SampleFormat.every((f) => f === 1 || f === 2))
+  ) {
+    // The TIFF reader provides integer arrays only. Use all bands, including undefined extras (e.g. NIR).
+    if (n === 4)
+      return (a, i) => {
+        const k = i * 4;
+        return (a[k] | a[k + 1] | a[k + 2] | a[k + 3]) !== 0;
+      };
+    if (n === 3)
+      return (a, i) => {
+        const k = i * 3;
+        return (a[k] | a[k + 1] | a[k + 2]) !== 0;
+      };
+    if (n === 1) return (a, i) => a[i] !== 0;
+  }
+  return (a, i) => {
+    let keep = !zero;
+    for (let j = 0; j < n; j++) {
+      const v = a[i * n + j];
+      if (!Number.isFinite(v)) return false;
+      if (j === ai) {
+        if (v <= 0) return false;
+        continue;
+      }
+      if (!zero && nd !== null && v === nd) return false;
+      if (v !== 0) keep = true;
+    }
+    return keep;
+  };
 }
 
-async function previewRaster(r,bands,w,h){
- if(!r.im)return read(r,0,0,r.w,r.h,bands,w,h);
- // Keep working windows bounded; extremely large compressed source strips can still require high RAM.
- let out=new Float32Array(w*h*bands.length);
- let step=Math.max(1,Math.min(32,Math.floor(4e6/(Math.max(1,r.w)*bands.length)*h/r.h)));
- for(let y=0;y<h;y+=step){let end=Math.min(h,y+step),sy=Math.floor(y*r.h/h),ey=Math.max(sy+1,Math.floor(end*r.h/h)),a=await read(r,0,sy,r.w,ey-sy,bands,w,end-y);out.set(a,y*w*bands.length)}
- return out
+
+
+
+const TIFF = /\.tiff?$/i;
+async function openRaster(file) {
+  if (TIFF.test(file.name)) {
+    let t = await fromBlob(file),
+      im = await t.getImage();
+    let hasInternalMask = false;
+    for (let i = 1; i < (await t.getImageCount()); i++) {
+      if ((await t.getImage(i)).getFileDirectory().NewSubfileType & 4) hasInternalMask = true;
+    }
+    return {
+      im,
+      hasInternalMask,
+      w: im.getWidth(),
+      h: im.getHeight(),
+      n: im.getSamplesPerPixel(),
+      fd: im.getFileDirectory(),
+      geo: im.getGeoKeys(),
+      file,
+    };
+  }
+  let bitmap = await createImageBitmap(file);
+  return { bitmap, w: bitmap.width, h: bitmap.height, n: 3, file };
+}
+async function read(r, x, y, w, h, bands, width = w, height = h) {
+  if (r.im)
+    return await r.im.readRasters({
+      window: [x, y, x + w, y + h],
+      samples: bands,
+      interleave: true,
+      width,
+      height,
+      resampleMethod: 'nearest',
+    });
+  let c = new OffscreenCanvas(width, height),
+    ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(r.bitmap, x, y, w, h, 0, 0, width, height);
+  let a = ctx.getImageData(0, 0, width, height).data,
+    o = new Uint8Array(width * height * bands.length);
+  for (let i = 0; i < width * height; i++)
+    for (let j = 0; j < bands.length; j++) o[i * bands.length + j] = a[i * 4 + bands[j]];
+  return o;
+}
+function geoInfo(r) {
+  let f = r.fd || {},
+    g = r.geo || {},
+    scale = f.ModelPixelScale,
+    trans = f.ModelTransformation,
+    area = trans ? Math.abs(trans[0] * trans[5] - trans[1] * trans[4]) : scale ? Math.abs(scale[0] * scale[1]) : 0;
+  let projected =
+    g.GTModelTypeGeoKey === 1 &&
+    (g.ProjLinearUnitsGeoKey === 9001 ||
+      (!g.ProjLinearUnitsGeoKey && g.ProjectedCSTypeGeoKey >= 32601 && g.ProjectedCSTypeGeoKey <= 32760));
+  return {
+    area,
+    projected,
+    crs: g.ProjectedCSTypeGeoKey || g.GeographicTypeGeoKey || 'Unknown',
+    bits: Array.from(f.BitsPerSample || (r.bitmap ? [8, 8, 8] : [])),
+    format: Array.from(f.SampleFormat || [1]),
+    alpha: Array.from(f.ExtraSamples || []).some((v) => v === 1 || v === 2) || !!((f.NewSubfileType || 0) & 4),
+  };
+}
+async function preflight(r) {
+  let f = r.fd || {},
+    g = geoInfo(r),
+    head = new Uint8Array(await r.file.slice(0, 4).arrayBuffer());
+  return [
+    ['GeoTIFF', !!r.im && !!((f.ModelTiepoint && f.ModelPixelScale) || f.ModelTransformation) && g.area > 0],
+    ['Little endian', head[0] === 73 && head[1] === 73],
+    ['Uncompressed', (f.Compression ?? 1) === 1],
+    ['Stripped', !!f.StripOffsets && !f.TileOffsets],
+    ['Pixel-interleaved', (f.PlanarConfiguration ?? 1) === 1],
+    ['16 bit', g.bits.length > 0 && g.bits.every((x) => x === 16)],
+    ['No alpha or internal mask', !g.alpha && !r.hasInternalMask],
+    ['Projected metres', g.projected],
+    ['Grid > 1 km² (before NoData)', g.projected && g.area * r.w * r.h > 1e6],
+    ['File ≤ 10 GB', r.file.size <= 1e10],
+  ];
+}
+// Small downloads use a Blob. For larger crops the caller supplies a transactional
+// writable file. Write data once and patch the reserved header after finding exact DN extrema.
+const MEMORY_CROP_LIMIT = 512 * 1024 ** 2;
+function cropBytes(r, w, h, depth) {
+  const bytes = w * h * r.n * (depth === '8' ? 1 : depth === '16' ? 2 : geoInfo(r).bits[0] / 8);
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) throw Error('Invalid output size');
+  return bytes;
+}
+async function cropTiff(r, x, y, w, h, onProgress = () => {}, options = {}) {
+  if (r.hasInternalMask) throw Error('Internal TIFF mask detected. Convert to explicit NoData first.');
+  let geo = geoInfo(r),
+    f = r.fd;
+  if (
+    !r.im ||
+    geo.alpha ||
+    !geo.bits.length ||
+    ![8, 16].includes(geo.bits[0]) ||
+    !geo.bits.every((b) => b === geo.bits[0]) ||
+    !geo.format.every((v) => v === 1 || v === 2) ||
+    new Set(geo.format).size > 1 ||
+    (geo.bits[0] === 8 && geo.format[0] === 2)
+  )
+    throw Error('Requires unsigned 8-bit or unsigned/signed 16-bit TIFF, without alpha.');
+  let bit = options.outputDepth === '8' ? 8 : options.outputDepth === '16' || options.promote16 ? 16 : geo.bits[0],
+    bpp = bit / 8,
+    reduce = bit === 8 && geo.bits[0] === 16,
+    format = reduce ? 1 : geo.format[0];
+  if (![x, y, w, h].every(Number.isInteger) || x < 0 || y < 0 || w < 1 || h < 1 || x + w > r.w || y + h > r.h)
+    throw Error('Crop outside source.');
+  if (options.naraStrict && (!geo.projected || !geo.area || w * h * geo.area <= 1e6 || bit !== 16))
+    throw Error('NaraSpace requires projected metres, >1 km² and 16-bit.');
+  const writer = options.writer,
+    rawBytes = cropBytes(r, w, h, String(bit));
+  if (!writer && rawBytes > MEMORY_CROP_LIMIT)
+    throw Error(
+      'Large TIFF export needs direct disk access. Use a current desktop Chrome or Edge browser on HTTPS, or export GeoJSON only.',
+    );
+  if (w * r.n * bpp > 32 * 1024 ** 2) throw Error('Output scanline too large. Select a narrower crop.');
+  const policy = validityPolicy(r),
+    valid = validRule(r);
+  const big = rawBytes >= 2 ** 32 - 1024 ** 2 || !!options.forceBigTIFF;
+  let mask = options.shape,
+    fill = options.noData ?? 0,
+    maskedPixels = 0,
+    validPixels = 0,
+    originalNoData = r.im.getGDALNoData?.();
+  if (mask && Number.isInteger(originalNoData) && originalNoData !== fill) throw Error('Preserve source NoData value.');
+  if (
+    mask &&
+    !reduce &&
+    (!Number.isInteger(fill) ||
+      fill < (geo.format[0] === 2 ? -32768 : 0) ||
+      fill > (geo.format[0] === 2 ? 32767 : 2 ** bit - 1))
+  )
+    throw Error('NoData outside output sample range');
+  let reserve = reduce && (mask || policy.zero || f.GDAL_NODATA !== undefined);
+  if (reduce && f.GDAL_NODATA !== undefined && !Number.isFinite(originalNoData))
+    throw Error('Cannot convert unrecognized source NoData.');
+  const sr = Math.max(1, Math.floor((4 * 1024 ** 2) / (w * r.n * bpp))),
+    counts = Array.from({ length: Math.ceil(h / sr) }, (_, i) => Math.min(sr, h - i * sr) * w * r.n * bpp),
+    parts = [],
+    mins = Array(r.n).fill(Infinity),
+    maxs = Array(r.n).fill(-Infinity),
+    samples = Array.from({ length: r.n }, (_, i) => i);
+  const makeHeader = () => {
+    let tags = [];
+    let add = (tag, type, values) =>
+      tags.push({
+        tag,
+        type,
+        values: typeof values === 'string' ? Array.from(new TextEncoder().encode(values + '\0')) : Array.from(values),
+      });
+    add(256, 4, [w]);
+    add(257, 4, [h]);
+    add(258, 3, Array(r.n).fill(bit));
+    add(259, 3, [1]);
+    let photo = f.PhotometricInterpretation === 2 && r.n >= 3 ? 2 : f.PhotometricInterpretation === 0 ? 0 : 1;
+    if (f.PhotometricInterpretation === 3) throw Error('Palette TIFF crop export requires color table support.');
+    add(262, 3, [photo]);
+    add(
+      273,
+      big ? 16 : 4,
+      counts.map(() => 0),
+    );
+    add(277, 3, [r.n]);
+    add(278, 4, [sr]);
+    add(279, 4, counts);
+    add(284, 3, [1]);
+    add(339, 3, Array(r.n).fill(format));
+    if (r.n > (photo === 2 ? 3 : 1)) add(338, 3, Array(r.n - (photo === 2 ? 3 : 1)).fill(0));
+    add(340, format === 2 ? 8 : 3, mins);
+    add(341, format === 2 ? 8 : 3, maxs);
+    if (f.ModelTransformation) {
+      let a = Array.from(f.ModelTransformation);
+      for (let j = 0; j < 4; j++) a[j * 4 + 3] += a[j * 4] * x + a[j * 4 + 1] * y;
+      add(34264, 12, a);
+    } else if (f.ModelPixelScale && f.ModelTiepoint) {
+      let t = Array.from(f.ModelTiepoint);
+      for (let j = 0; j < t.length; j += 6) {
+        t[j] -= x;
+        t[j + 1] -= y;
+      }
+      add(33550, 12, f.ModelPixelScale);
+      add(33922, 12, t);
+    }
+    if (f.GeoKeyDirectory) add(34735, 3, f.GeoKeyDirectory);
+    if (f.GeoDoubleParams) add(34736, 12, f.GeoDoubleParams);
+    if (f.GeoAsciiParams)
+      add(
+        34737,
+        2,
+        typeof f.GeoAsciiParams === 'string' ? f.GeoAsciiParams.replace(/\0$/, '') : f.GeoAsciiParams.join(''),
+      );
+    if (mask || f.GDAL_NODATA !== undefined || reserve)
+      add(42113, 2, String(reduce ? 0 : mask ? fill : f.GDAL_NODATA).replace(/\0$/, ''));
+    // Preserve multi-band structure without declaring alpha. Vendor should confirm multi-band photometric requirements.
+    tags.sort((a, b) => a.tag - b.tag);
+    const sizes = { 2: 1, 3: 2, 4: 4, 8: 2, 12: 8, 16: 8 };
+    const inline = big ? 8 : 4,
+      entry = big ? 20 : 12,
+      ifd = big ? 16 : 8,
+      first = ifd + (big ? 8 : 2);
+    let off = first + tags.length * entry + inline;
+    for (const t of tags) {
+      t.bytes = t.values.length * sizes[t.type];
+      if (t.bytes > inline) {
+        off = Math.ceil(off / 8) * 8;
+        t.offset = off;
+        off += t.bytes;
+      }
+    }
+    const start = Math.ceil(off / 8) * 8;
+    let position = start;
+    tags.find((t) => t.tag === 273).values = counts.map((c) => {
+      let current = position;
+      position += c;
+      return current;
+    });
+    if (!Number.isSafeInteger(position) || (!big && position >= 2 ** 32)) throw Error('TIFF output size overflow');
+    const out = new Uint8Array(start),
+      dv = new DataView(out.buffer);
+    const addr = (pos, v) => (big ? dv.setBigUint64(pos, BigInt(v), true) : dv.setUint32(pos, v, true));
+    out[0] = out[1] = 73;
+    dv.setUint16(2, big ? 43 : 42, true);
+    if (big) dv.setUint16(4, 8, true);
+    addr(big ? 8 : 4, ifd);
+    if (big) addr(ifd, tags.length);
+    else dv.setUint16(ifd, tags.length, true);
+    tags.forEach((t, i) => {
+      const pos = first + entry * i;
+      dv.setUint16(pos, t.tag, true);
+      dv.setUint16(pos + 2, t.type, true);
+      addr(pos + 4, t.values.length);
+      let dest = pos + 4 + inline;
+      if (t.bytes > inline) {
+        addr(dest, t.offset);
+        dest = t.offset;
+      }
+      t.values.forEach((v, j) => {
+        const p = dest + j * sizes[t.type];
+        if (t.type === 2) dv.setUint8(p, v);
+        else if (t.type === 3) dv.setUint16(p, v, true);
+        else if (t.type === 8) dv.setInt16(p, v, true);
+        else if (t.type === 4) dv.setUint32(p, v, true);
+        else if (t.type === 16) dv.setBigUint64(p, BigInt(v), true);
+        else dv.setFloat64(p, v, true);
+      });
+    });
+    return out;
+  };
+  const size = makeHeader().length;
+  if (writer) await writer.write(new Uint8Array(size));
+  for (let row = 0; row < h; row += sr) {
+    if (options.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const lines = Math.min(sr, h - row),
+      a = await read(r, x, y + row, w, lines, samples);
+    if (a.length !== w * lines * r.n) throw Error('Incomplete raster window');
+    const native = !mask && !reduce && a.BYTES_PER_ELEMENT === bpp && new Uint8Array(Uint16Array.of(1).buffer)[0] === 1;
+    const data = native ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : new Uint8Array(a.length * bpp);
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    for (let k = 0, idx = 0; k < w * lines; k++, idx += r.n) {
+      const outside = mask && !shapeContains(mask, x + (k % w) + 0.5, y + row + Math.floor(k / w) + 0.5);
+      const keep = !outside && valid(a, k);
+      if (outside) maskedPixels++;
+      if (keep) validPixels++;
+      for (let j = 0; j < r.n; j++) {
+        const i = idx + j;
+        if (mask && !reduce && !outside && a[i] === fill && originalNoData !== fill && !(policy.zero && fill === 0))
+          throw Error('NoData value collides with original DN. Choose another mask value.');
+        // If the requested fill changes the TIFF sentinel, carry existing all-zero
+        // holes across as well. Otherwise reopening this export would inflate its area.
+        let v = outside || (mask && policy.zero && !keep) ? fill : a[i];
+        if (reduce) {
+          const min = geo.format[0] === 2 ? -32768 : 0;
+          v = !keep ? 0 : Math.round(((v - min) / 65535) * (reserve ? 254 : 255)) + (reserve ? 1 : 0);
+        }
+        if (v < mins[j]) mins[j] = v;
+        if (v > maxs[j]) maxs[j] = v;
+        if (native) continue;
+        if (bit === 8) dv.setUint8(i, v);
+        else if (format === 2) dv.setInt16(i * 2, v, true);
+        else dv.setUint16(i * 2, v, true);
+      }
+    }
+    if (writer) await writer.write(data);
+    else parts.push(data);
+    onProgress((row + lines) / h);
+  }
+  if (mask && maskedPixels === w * h) throw Error('Shape contains no pixel centres. Draw a larger region.');
+  const header = makeHeader();
+  if (header.length !== size) throw Error('Header size changed during export');
+  if (options.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+  if (writer) {
+    await writer.seek(0);
+    await writer.write(header);
+    await writer.truncate(rawBytes + size);
+  }
+  return {
+    blob: writer ? null : new Blob([header, ...parts], { type: 'image/tiff' }),
+    mins,
+    maxs,
+    maskedPixels,
+    validPixels,
+    bytes: rawBytes + size,
+    bigTIFF: big,
+    noDataRule: policy.rule,
+  };
 }
 
-async function cropBitmap(r,x,y,w,h,shape=null){if(!r.bitmap||![x,y,w,h].every(Number.isInteger)||x<0||y<0||w<1||h<1||x+w>r.w||y+h>r.h)throw Error('Invalid crop window');if(w*h*4>512*1024**2)throw Error('Browser export safety limit');let c=new OffscreenCanvas(w,h),ctx=c.getContext('2d');if(shape){ctx.beginPath();if(shape.type==='circle')ctx.arc(shape.cx-x,shape.cy-y,shape.radius,0,Math.PI*2);else{shape.points.forEach(([px,py],i)=>i?ctx.lineTo(px-x,py-y):ctx.moveTo(px-x,py-y));ctx.closePath()}ctx.clip()}ctx.drawImage(r.bitmap,x,y,w,h,0,0,w,h);return c.convertToBlob({type:'image/png'})}
+async function previewRaster(r, bands, w, h) {
+  if (!r.im) return read(r, 0, 0, r.w, r.h, bands, w, h);
+  // Keep working windows bounded; extremely large compressed source strips can still require high RAM.
+  let out = new Float32Array(w * h * bands.length);
+  let step = Math.max(1, Math.min(32, Math.floor(((4e6 / (Math.max(1, r.w) * bands.length)) * h) / r.h)));
+  for (let y = 0; y < h; y += step) {
+    let end = Math.min(h, y + step),
+      sy = Math.floor((y * r.h) / h),
+      ey = Math.max(sy + 1, Math.floor((end * r.h) / h)),
+      a = await read(r, 0, sy, r.w, ey - sy, bands, w, end - y);
+    out.set(a, y * w * bands.length);
+  }
+  return out;
+}
+
+async function cropBitmap(r, x, y, w, h, shape = null) {
+  if (
+    !r.bitmap ||
+    ![x, y, w, h].every(Number.isInteger) ||
+    x < 0 ||
+    y < 0 ||
+    w < 1 ||
+    h < 1 ||
+    x + w > r.w ||
+    y + h > r.h
+  )
+    throw Error('Invalid crop window');
+  if (w * h * 4 > 512 * 1024 ** 2) throw Error('Browser export safety limit');
+  let c = new OffscreenCanvas(w, h),
+    ctx = c.getContext('2d');
+  if (shape) {
+    ctx.beginPath();
+    if (shape.type === 'circle') ctx.arc(shape.cx - x, shape.cy - y, shape.radius, 0, Math.PI * 2);
+    else {
+      shape.points.forEach(([px, py], i) => (i ? ctx.lineTo(px - x, py - y) : ctx.moveTo(px - x, py - y)));
+      ctx.closePath();
+    }
+    ctx.clip();
+  }
+  ctx.drawImage(r.bitmap, x, y, w, h, 0, 0, w, h);
+  return c.convertToBlob({ type: 'image/png' });
+}
 
 // Preview rendering only: source DN never modified.
 function previewRanges(a,n,nodata=null,percent=2){
@@ -580,7 +1036,7 @@ function makeReport(rows,opts,recommend=()=>[]){
  }
  if(opts.coverage){
   const pixelTotal=cov.pixelKnown?n(cov.pixels):'—',areaTotal=cov.areaKnown?n(cov.areaKm2,6):'—';
-  body+=block(l('Image inventory & valid data area','บัญชีภาพและพื้นที่ข้อมูลจริง'),cards([[l('Total known pixels','พิกเซลรวมที่ทราบ'),pixelTotal],[l('Sum of known areas (km²)','ผลรวมพื้นที่ที่ทราบ (ตร.กม.)'),areaTotal],[l('Area available / total','ภาพที่ทราบพื้นที่ / ทั้งหมด'),cov.areaKnown+' / '+cov.count]])+table(['#',l('Image file','ชื่อไฟล์ภาพ'),l('Dimensions (px)','ขนาด (px)'),l('Pixels','พิกเซล'),'CRS',l('Area (km²)','พื้นที่ (ตร.กม.)')],rows.map((r,i)=>[i+1,h(r.name),r.w&&r.h?n(r.w)+' × '+n(r.h):'—',n(r.pixels),epsg(r),n(r.areaKm2,6)]),'<tfoot><tr><td colspan="3">'+h(l('Known subtotal','ผลรวมเฉพาะข้อมูลที่ทราบ'))+'</td><td>'+pixelTotal+'</td><td>—</td><td>'+areaTotal+'</td></tr></tfoot>')+note(l('Valid pixels exclude explicit NoData, non-finite data and transparent alpha; zero is valid unless marked NoData. Area = valid pixels × affine cell area / 1,000,000 for projected metre grids. Evaluated valid windows count overlap once per image; totals across images may overlap. — means unavailable, not zero.','นับเฉพาะพิกเซลที่มีข้อมูลจริง ไม่รวม NoData ค่าที่ไม่เป็นจำนวน และ Alpha โปร่งใส ค่า 0 ถือว่าใช้ได้หากไม่ได้ระบุ NoData พื้นที่ใช้พื้นที่เซลล์ของกริดพิกัดเมตร หน้าต่างที่ซ้อนกันนับครั้งเดียวต่อภาพ ผลรวมระหว่างภาพอาจซ้ำ — หมายถึงไม่มีข้อมูล ไม่ใช่ศูนย์')));
+  body+=block(l('Image inventory & valid data area','บัญชีภาพและพื้นที่ข้อมูลจริง'),cards([[l('Total known pixels','พิกเซลรวมที่ทราบ'),pixelTotal],[l('Sum of known areas (km²)','ผลรวมพื้นที่ที่ทราบ (ตร.กม.)'),areaTotal],[l('Area available / total','ภาพที่ทราบพื้นที่ / ทั้งหมด'),cov.areaKnown+' / '+cov.count]])+table(['#',l('Image file','ชื่อไฟล์ภาพ'),l('Dimensions (px)','ขนาด (px)'),l('Pixels','พิกเซล'),'CRS',l('Area (km²)','พื้นที่ (ตร.กม.)')],rows.map((r,i)=>[i+1,h(r.name),r.w&&r.h?n(r.w)+' × '+n(r.h):'—',n(r.pixels),epsg(r),n(r.areaKm2,6)]),'<tfoot><tr><td colspan="3">'+h(l('Known subtotal','ผลรวมเฉพาะข้อมูลที่ทราบ'))+'</td><td>'+pixelTotal+'</td><td>—</td><td>'+areaTotal+'</td></tr></tfoot>')+note(l('Valid pixels exclude NoData, non-finite samples and transparent alpha. Active rules · '+h([...new Set(rows.map(r=>r.noDataRule||'file tags'))].join(', '))+'. Area = valid pixels × affine cell area / 1,000,000 for projected metre grids. Evaluated valid windows count overlap once per image; totals across images may overlap. — means unavailable, not zero.','นับเฉพาะพิกเซลที่มีข้อมูลจริง ไม่รวม NoData ค่าที่ไม่เป็นจำนวน และ Alpha โปร่งใส เกณฑ์ที่ใช้ · '+h([...new Set(rows.map(r=>r.noDataRule||'file tags'))].join(', '))+' พื้นที่ใช้พื้นที่เซลล์ของกริดพิกัดเมตร หน้าต่างที่ซ้อนกันนับครั้งเดียวต่อภาพ ผลรวมระหว่างภาพอาจซ้ำ — หมายถึงไม่มีข้อมูล ไม่ใช่ศูนย์')));
  }
  if(opts.results){
   const size=Object.hasOwn(quicklookSizes,opts.quicklook)?opts.quicklook:null;
@@ -597,10 +1053,10 @@ function makeReport(rows,opts,recommend=()=>[]){
  if(opts.method)body+=block(l('Method and diagnostic records','วิธีประเมินและบันทึกข้อผิดพลาด'),table(['#',l('Image file','ชื่อไฟล์ภาพ'),l('Method / parameters','วิธี / พารามิเตอร์'),l('Errors (original diagnostics)','ข้อผิดพลาด (ข้อความต้นฉบับ)')],rows.map((r,i)=>[i+1,h(r.name),h(l(r.method,r.method==='Full scene'?'เต็มภาพ':r.method==='5-crop'?'สุ่ม 5 ส่วน':r.method)+'; seed='+r.settings.seed+'; bands='+r.settings.bands+'; cutoff='+r.settings.cutoff),h(r.errors.join('; ')||'—')])));
  if(opts.guidance)body+=block(l('Review guidance','ข้อแนะนำการตรวจทาน'),table(['#',l('Image file','ชื่อไฟล์ภาพ'),l('Guidance','ข้อแนะนำ')],rows.filter(r=>r.status!=='PASS'||r.flags.includes(false)).map(r=>[rows.indexOf(r)+1,h(r.name),recommend(r,opts.lang).map(h).join('<br>')||'—'])));
  if(opts.sign)body+=block(l('Review and approval','การตรวจทานและรับรอง'),'<div class="sign"><div>'+h(l('Prepared by','ผู้จัดทำ'))+'<p>'+h(opts.author||'___________________')+'</p>'+h(l('Signature / date','ลายมือชื่อ / วันที่'))+' __________________</div><div>'+h(l('Reviewed by','ผู้ตรวจทาน'))+'<p>'+h(opts.reviewer||'___________________')+'</p>'+h(l('Signature / date','ลายมือชื่อ / วันที่'))+' __________________</div></div>');
- return '<!doctype html><html lang="'+(th?'th':'en')+'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+h(title)+'</title><style>'+REPORT_CSS+'</style></head><body><div class="toolbar"><button onclick="window.print()">'+h(l('Print / Save as PDF','พิมพ์ / บันทึก PDF'))+'</button></div><main><header><div class="brand">GISTDA / RELIs <span>CALIBRATION & VALIDATION</span></div><div class="kicker">THEOS · EARTH OBSERVATION · QUALITY CONTROL</div><h1>'+h(title)+'</h1><div class="meta"><div>'+h(l('Report date (YYYY-MM-DD)','วันที่รายงาน (ปี-เดือน-วัน)'))+'<b>'+h(date)+'</b></div><div>'+h(l('Report reference','เลขที่รายงาน'))+'<b>'+h(opts.ref||'—')+'</b></div><div>'+h(l('Prepared by','ผู้จัดทำ'))+'<b>'+h(opts.author||'—')+'</b></div></div></header>'+body+'<section class="basis"><h2>'+h(l('Assessment basis','หลักเกณฑ์การประเมิน'))+'</h2><p>'+h(l('Thresholds (NIQE / BRISQUE / PIQE; lower is better): ','เกณฑ์ (NIQE / BRISQUE / PIQE; ยิ่งต่ำยิ่งดี): ')+rules.join('; '))+'</p><p>'+h(l('PASS: the selected minimum number of metrics pass, with all metrics calculated. ERROR: incomplete calculation; excluded from the pass-count distribution. Means use available finite values only.','ผ่าน: ผ่านตามจำนวนดัชนีขั้นต่ำที่เลือกและคำนวณครบทุกดัชนี ERROR: คำนวณไม่ครบ ไม่นับในกลุ่มจำนวนดัชนีที่ผ่าน ค่าเฉลี่ยใช้เฉพาะค่าที่คำนวณได้'))+' · '+h(l('Applied minimum: ','ขั้นต่ำที่ใช้: ')+acceptance+'/3')+'</p>'+note(l('Independent browser implementation; equivalence with NaraSpace remains to be validated. No-reference scores do not establish geometric or radiometric accuracy. Not final product certification.','วิธีคำนวณในเบราว์เซอร์ยังต้องยืนยันความเทียบเท่ากับ NaraSpace ดัชนีแบบไม่ใช้ภาพอ้างอิงไม่ได้ยืนยันความถูกต้องทางเรขาคณิตหรือรังสี ไม่ใช่การรับรองผลิตภัณฑ์ขั้นสุดท้าย'))+'</section><footer>© GISTDA / RELIs · THEOS SR Quality Portal v5.0.2 · '+h(l('Generated (UTC)','สร้างเมื่อ (UTC)'))+' '+h(now)+' · '+h(l('Full audit: JSON export','ข้อมูลตรวจสอบฉบับเต็ม: ส่งออก JSON'))+'</footer></main></body></html>';
+ return '<!doctype html><html lang="'+(th?'th':'en')+'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+h(title)+'</title><style>'+REPORT_CSS+'</style></head><body><div class="toolbar"><button onclick="window.print()">'+h(l('Print / Save as PDF','พิมพ์ / บันทึก PDF'))+'</button></div><main><header><div class="brand">GISTDA / RELIs <span>CALIBRATION & VALIDATION</span></div><div class="kicker">THEOS · EARTH OBSERVATION · QUALITY CONTROL</div><h1>'+h(title)+'</h1><div class="meta"><div>'+h(l('Report date (YYYY-MM-DD)','วันที่รายงาน (ปี-เดือน-วัน)'))+'<b>'+h(date)+'</b></div><div>'+h(l('Report reference','เลขที่รายงาน'))+'<b>'+h(opts.ref||'—')+'</b></div><div>'+h(l('Prepared by','ผู้จัดทำ'))+'<b>'+h(opts.author||'—')+'</b></div></div></header>'+body+'<section class="basis"><h2>'+h(l('Assessment basis','หลักเกณฑ์การประเมิน'))+'</h2><p>'+h(l('Thresholds (NIQE / BRISQUE / PIQE; lower is better): ','เกณฑ์ (NIQE / BRISQUE / PIQE; ยิ่งต่ำยิ่งดี): ')+rules.join('; '))+'</p><p>'+h(l('PASS: the selected minimum number of metrics pass, with all metrics calculated. ERROR: incomplete calculation; excluded from the pass-count distribution. Means use available finite values only.','ผ่าน: ผ่านตามจำนวนดัชนีขั้นต่ำที่เลือกและคำนวณครบทุกดัชนี ERROR: คำนวณไม่ครบ ไม่นับในกลุ่มจำนวนดัชนีที่ผ่าน ค่าเฉลี่ยใช้เฉพาะค่าที่คำนวณได้'))+' · '+h(l('Applied minimum: ','ขั้นต่ำที่ใช้: ')+acceptance+'/3')+'</p>'+note(l('Independent browser implementation; equivalence with NaraSpace remains to be validated. No-reference scores do not establish geometric or radiometric accuracy. Not final product certification.','วิธีคำนวณในเบราว์เซอร์ยังต้องยืนยันความเทียบเท่ากับ NaraSpace ดัชนีแบบไม่ใช้ภาพอ้างอิงไม่ได้ยืนยันความถูกต้องทางเรขาคณิตหรือรังสี ไม่ใช่การรับรองผลิตภัณฑ์ขั้นสุดท้าย'))+'</section><footer>© GISTDA / RELIs · THEOS SR Quality Portal v5.1.0 · '+h(l('Generated (UTC)','สร้างเมื่อ (UTC)'))+' '+h(now)+' · '+h(l('Full audit: JSON export','ข้อมูลตรวจสอบฉบับเต็ม: ส่งออก JSON'))+'</footer></main></body></html>';
 }
-const REPORT_CSS=`
-@page{size:A4 portrait;margin:14mm 12mm 15mm}*{box-sizing:border-box}body{margin:0;background:#e8edf3;color:#18334c;font:11px/1.5 "Segoe UI",Tahoma,Arial,sans-serif}main{max-width:210mm;margin:12px auto;background:white;padding:14mm;box-shadow:0 3px 18px #152d4620}.toolbar{max-width:210mm;margin:12px auto;text-align:right}.toolbar button{background:#075c78;color:white;padding:10px 20px;border:0;border-radius:5px;font-weight:bold;cursor:pointer}header{border-top:5px solid #12344e;padding-top:13px;border-bottom:1px solid #97adbf;margin-bottom:19px}.brand{font-weight:800;color:#153a58;font-size:16px;letter-spacing:.6px}.brand span{font-size:8px;margin-left:10px;color:#536e81}.kicker{font-size:8px;letter-spacing:1.2px;color:#08748a;margin:15px 0 3px}h1{font-size:23px;line-height:1.25;margin:0 0 14px;overflow-wrap:anywhere}.meta{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;background:#f0f5f8;padding:11px;margin-bottom:10px;font-size:9px;color:#526b7c}.meta b{display:block;color:#18334c;font-size:11px;overflow-wrap:anywhere}section{margin:17px 0}h2{font-size:14px;line-height:1.35;color:#123a56;border-left:3px solid #138399;padding-left:8px;margin:0 0 10px;break-after:avoid}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:7px;margin:0 0 12px;break-inside:avoid}.cards div{border:1px solid #c9d9e5;border-top:3px solid #137d91;border-radius:3px;padding:10px;background:#f6f9fb}.cards small{display:block;color:#536b7e;font-size:9px}.cards strong{display:block;font-size:17px;color:#12344e;overflow-wrap:anywhere;margin-top:4px;font-variant-numeric:tabular-nums}table{border-collapse:collapse;width:100%;table-layout:auto;font-size:9.5px;line-height:1.4;font-variant-numeric:tabular-nums}thead{display:table-header-group}th{text-align:left;background:#183d58;color:#fff;padding:7px 5px;font-weight:600}td{padding:7px 5px;border-bottom:1px solid #d2dee6;vertical-align:top;overflow-wrap:anywhere;word-break:break-word}td:nth-child(2){min-width:70px}tbody tr:nth-child(even){background:#f2f6f9}tr,tfoot{break-inside:avoid}tfoot{font-weight:bold;border-top:2px solid #164660;background:#eaf2f7}td .metric{display:block;color:#52697b;font-size:8px;white-space:normal}.PASS{color:#006747;font-weight:bold}.FAIL{color:#a51f35;font-weight:bold}.ERROR{color:#895600;font-weight:bold}.note{font-size:9px;color:#526778;line-height:1.55;background:#f2f6f9;border-left:2px solid #91aab9;padding:8px 10px;break-inside:avoid}.distribution{font-size:10px}.sign{display:grid;grid-template-columns:1fr 1fr;gap:22px;break-inside:avoid}.sign div{border:1px solid #c9d9e5;padding:12px;overflow-wrap:anywhere}.sign p{margin:16px 0}.basis p{margin:5px 0}footer{border-top:1px solid #9eb0bf;color:#526b7e;font-size:8px;padding:9px 0;overflow-wrap:anywhere}@media print{body{background:white}main{max-width:none;margin:0;padding:0;box-shadow:none}.toolbar{display:none}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}@media screen and (max-width:600px){main{margin:0;padding:14px}.meta,.sign{grid-template-columns:1fr}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}table{font-size:8px}}
+const REPORT_CSS="/* Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: Noto\nUpstream-Contact: https://github.com/googlei18n/noto-fonts/issues\n http://groups.google.com/group/noto-font\nSource: https://github.com/googlei18n/noto-fonts\n\nFiles: *\nCopyright:\n  2010,2012-2020, Google Inc.\n  2015-2020, Google LLC.\nLicense-Grant:\n This Font Software is licensed under the SIL Open Font License,\n Version 1.1.\nLicense: OFL-1.1\n\nFiles:\n debian/*\nCopyright:\n  2013-2020, Jonas Smedegaard <dr@jones.dk>\n  2020, Purism, SPC\n  2013, Vasudev Kamath <kamathvasudev@gmail.com>\nLicense-Grant:\n This program is free software;\n you can redistribute it and/or modify it\n under the terms of the GNU General Public License\n as published by the Free Software Foundation;\n either version 3, or (at your option) any later version.\nLicense: GPL-3+\n\nFiles:\n debian/NotoMono/NotoMono-Regular.ttf\nCopyright:\n  2007, Google Inc.\nLicense-Grant:\n This Font Software is licensed under the SIL Open Font License,\n Version 1.1.\nLicense: OFL-1.1\n\nLicense: OFL-1.1\n PREAMBLE\n .\n The goals of the Open Font License (OFL) are to stimulate\n worldwide development of collaborative font projects,\n to support the font creation efforts\n of academic and linguistic communities,\n and to provide a free and open framework\n in which fonts may be shared and improved\n in partnership with others.\n .\n The OFL allows the licensed fonts to be used, studied,\n modified and redistributed freely\n as long as they are not sold by themselves.\n The fonts, including any derivative works,\n can be bundled, embedded,\n redistributed and/or sold with any software\n provided that any reserved names are not used\n by derivative works.\n The fonts and derivatives, however,\n cannot be released under any other type of license.\n The requirement for fonts to remain under this license\n does not apply to any document\n created using the fonts or their derivatives.\n .\n DEFINITIONS\n .\n \"Font Software\" refers to the set of files\n released by the Copyright Holder(s) under this license\n and clearly marked as such.\n This may include source files, build scripts and documentation.\n .\n \"Reserved Font Name\" refers to any names specified as such\n after the copyright statement(s).\n .\n \"Original Version\" refers to the collection\n of Font Software components\n as distributed by the Copyright Holder(s).\n .\n \"Modified Version\" refers to any derivative\n made by adding to, deleting, or substituting --\n in part or in whole --\n any of the components of the Original Version,\n by changing formats\n or by porting the Font Software to a new environment.\n .\n \"Author\" refers to any designer, engineer, programmer,\n technical writer or other person\n who contributed to the Font Software.\n .\n PERMISSION & CONDITIONS\n .\n Permission is hereby granted, free of charge,\n to any person obtaining a copy of the Font Software,\n to use, study, copy, merge, embed, modify, redistribute,\n and sell modified and unmodified copies of the Font Software,\n subject to the following conditions:\n .\n 1) Neither the Font Software nor any of its individual components,\n in Original or Modified Versions,\n may be sold by itself.\n .\n 2) Original or Modified Versions of the Font Software\n may be bundled, redistributed and/or sold with any software,\n provided that each copy contains the above copyright notice\n and this license.\n These can be included either as stand-alone text files,\n human-readable headers or in the appropriate\n machine-readable metadata fields within text or binary files\n as long as those fields can be easily viewed by the user.\n .\n 3) No Modified Version of the Font Software may use\n the Reserved Font Name(s)\n unless explicit written permission is granted\n by the corresponding Copyright Holder.\n This restriction only applies to the primary font name\n as presented to the users.\n .\n 4) The name(s) of the Copyright Holder(s)\n or the Author(s) of the Font Software\n shall not be used to promote,\n endorse or advertise any Modified Version,\n except to acknowledge the contribution(s)\n of the Copyright Holder(s) and the Author(s)\n or with their explicit written permission.\n .\n 5) The Font Software,\n modified or unmodified, in part or in whole,\n must be distributed entirely under this license,\n and must not be distributed under any other license.\n The requirement for fonts to remain under this license\n does not apply to any document\n created using the Font Software.\n .\n TERMINATION\n .\n This license becomes null and void\n if any of the above conditions are not met.\n .\n DISCLAIMER\n .\n THE FONT SOFTWARE IS PROVIDED \"AS IS\",\n WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,\n INCLUDING BUT NOT LIMITED TO\n ANY WARRANTIES OF MERCHANTABILITY,\n FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT\n OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT.\n IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE\n FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,\n INCLUDING ANY GENERAL, SPECIAL, INDIRECT,\n INCIDENTAL, OR CONSEQUENTIAL DAMAGES,\n WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,\n ARISING FROM, OUT OF THE USE OR INABILITY TO USE\n THE FONT SOFTWARE OR FROM OTHER DEALINGS IN THE FONT SOFTWARE.\n\nLicense: GPL-3+\nLicense-Reference: /usr/share/common-licenses/GPL-3\n */\n@font-face{font-family:ReportThai;font-weight:400 500;src:url(data:font/ttf;base64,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AHQAbwAgAGkAcwAgAGEAIAB0AHIAYQBkAGUAbQBhAHIAawAgAG8AZgAgAEcAbwBvAGcAbABlACAASQBuAGMALgBNAG8AbgBvAHQAeQBwAGUAIABJAG0AYQBnAGkAbgBnACAASQBuAGMALgBNAG8AbgBvAHQAeQBwAGUAIABEAGUAcwBpAGcAbgAgAFQAZQBhAG0ARABlAHMAaQBnAG4AZQBkACAAYgB5ACAATQBvAG4AbwB0AHkAcABlACAAZABlAHMAaQBnAG4AIAB0AGUAYQBtAC4AaAB0AHQAcAA6AC8ALwB3AHcAdwAuAGcAbwBvAGcAbABlAC4AYwBvAG0ALwBnAGUAdAAvAG4AbwB0AG8ALwBoAHQAdABwADoALwAvAHcAdwB3AC4AbQBvAG4AbwB0AHkAcABlAC4AYwBvAG0ALwBzAHQAdQBkAGkAbwBUAGgAaQBzACAARgBvAG4AdAAgAFMAbwBmAHQAdwBhAHIAZQAgAGkAcwAgAGwAaQBjAGUAbgBzAGUAZAAgAHUAbgBkAGUAcgAgAHQAaABlACAAUwBJAEwAIABPAHAAZQBuACAARgBvAG4AdAAgAEwAaQBjAGUAbgBzAGUALAAgAFYAZQByAHMAaQBvAG4AIAAxAC4AMQAuACAAVABoAGkAcwAgAEYAbwBuAHQAIABTAG8AZgB0AHcAYQByAGUAIABpAHMAIABkAGkAcwB0AHIAaQBiAHUAdABlAGQAIABvAG4AIABhAG4AIAAiAEEAUwAgAEkAUwAiACAAQgBBAFMASQBTACwAIABXAEkAVABIAE8AVQBUACAAVwBBAFIAUgBBAE4AVABJAEUAUwAgAE8AUgAgAEMATwBOAEQASQBUAEkATwBOAFMAIABPAEYAIABBAE4AWQAgAEsASQBOAEQALAAgAGUAaQB0AGgAZQByACAAZQB4AHAAcgBlAHMAcwAgAG8AcgAgAGkAbQBwAGwAaQBlAGQALgAgAFMAZQBlACAAdABoAGUAIABTAEkATAAgAE8AcABlAG4AIABGAG8AbgB0ACAATABpAGMAZQBuAHMAZQAgAGYAbwByACAAdABoAGUAIABzAHAAZQBjAGkAZgBpAGMAIABsAGEAbgBnAHUAYQBnAGUALAAgAHAAZQByAG0AaQBzAHMAaQBvAG4AcwAgAGEAbgBkACAAbABpAG0AaQB0AGEAdABpAG8AbgBzACAAZwBvAHYAZQByAG4AaQBuAGcAIAB5AG8AdQByACAAdQBzAGUAIABvAGYAIAB0AGgAaQBzACAARgBvAG4AdAAgAFMAbwBmAHQAdwBhAHIAZQAuAGgAdAB0AHAAOgAvAC8AcwBjAHIAaQBwAHQAcwAuAHMAaQBsAC4AbwByAGcALwBPAEYATAACAAAAAAAA/5wAMgAAAAAAAAAAAAAAAAAAAAAAAAAAAIwAAAECAQMBBAEFAQYBBwEIAQkBCgELAQwBDQEOAQ8BEAERARIBEwEUARUAEAEWARcBGAEZARoBGwEcAR0BHgEfASABIQEiASMBJAElASYBJwEoASkBKgErASwBLQEuAS8BMAExATIBMwE0ATUBNgE3ATgBOQE6ATsBPAE9AT4BPwFAAUEBQgFDAUQBRQFGAUcBSAFJAUoBSwFMAU0BTgFPAVABUQFSAVMBVAFVAVYBVwFYAVkBWgFbAVwBXQFeAV8BYAFhAWIBYwFkAWUBZgFnAWgBaQFqAWsBbAFtAW4AAwFvAXABcQFyAXMBdAF1AXYBdwF4AXkBegF7AXwBfQF+AX8BgAGBAYIBgwGEAYUBhgGHAYgBiQGKAkNSBE5VTEwHdW5pMEU1QQd1bmkwRTNGB3VuaTBFMUEHdW5pMEUwOAd1bmkwRTBBB3VuaTBFMDkHdW5pMEUwQwd1bmkwRTBFDXVuaTBFMEUuc2hvcnQHdW5pMEUxNAd1bmkwRTU4B3VuaTBFNTUHdW5pMEUxRAd1bmkwRTFGB3VuaTBFNEYHdW5pMEU1NAd1bmkwRTJCB3VuaTBFMkUHdW5pMjAxMAd1bmkwRTAyB3VuaTBFMDUHdW5pMEUwMwd1bmkwRTA0B3VuaTBFMDYHdW5pMEU1Qgd1bmkwRTAxB3VuaTBFNDUHdW5pMEUyQw11bmkwRTJDLnNob3J0B3VuaTBFMjUHdW5pMEUyNg11bmkwRTI2LnNob3J0C3VuaTBFMjYwRTQ1B3VuaTAzMzELdW5pMDMzMS5hbHQHdW5pMEU0Qg51bmkwRTRCLm5hcnJvdw11bmkwRTRCLnNtYWxsB3VuaTBFNDgOdW5pMEU0OC5uYXJyb3cNdW5pMEU0OC5zbWFsbAd1bmkwRTMxDnVuaTBFMzEubmFycm93B3VuaTBFNDkOdW5pMEU0OS5uYXJyb3cNdW5pMEU0OS5zbWFsbAd1bmkwRTRBDnVuaTBFNEEubmFycm93DXVuaTBFNEEuc21hbGwHdW5pMEU0Nw51bmkwRTQ3Lm5hcnJvdwd1bmkwRTQ2B3VuaTBFMjEHdW5pMDBBMAd1bmkwRTA3B3VuaTBFNEQOdW5pMEU0RC5uYXJyb3cYbmlraGFoaXRfbWFpQ2hhdHRhd2F0aGFpH25pa2hhaGl0X21haUNoYXR0YXdhdGhhaS5uYXJyb3cSbmlraGFoaXRfbWFpRWt0aGFpGW5pa2hhaGl0X21haUVrdGhhaS5uYXJyb3cTbmlraGFoaXRfbWFpVGhvdGhhaRpuaWtoYWhpdF9tYWlUaG90aGFpLm5hcnJvdxNuaWtoYWhpdF9tYWlUcml0aGFpGm5pa2hhaGl0X21haVRyaXRoYWkubmFycm93B3VuaTBFNTkHdW5pMEUxMwd1bmkwRTE5B3VuaTBFMkQHdW5pMEU1MQd1bmkwRTJGB3VuaTBFM0ENdW5pMEUzQS5zbWFsbAd1bmkwRTFFB3VuaTBFMUMHdW5pMEUyMAd1bmkwRTFCB3VuaTBFMjMHdW5pMEUyNA11bmkwRTI0LnNob3J0C3VuaTBFMjQwRTQ1B3VuaTBFMzAHdW5pMEUzMgd1bmkwRTQxB3VuaTBFNDQHdW5pMEU0Mwd1bmkwRTMzB3VuaTBFNDAHdW5pMEUzNA51bmkwRTM0Lm5hcnJvdwd1bmkwRTM1DnVuaTBFMzUubmFycm93B3VuaTBFNDIHdW5pMEUzOA11bmkwRTM4LnNtYWxsB3VuaTBFMzYOdW5pMEUzNi5uYXJyb3cHdW5pMEUzNw51bmkwRTM3Lm5hcnJvdwd1bmkwRTM5DXVuaTBFMzkuc21hbGwHdW5pMEU1Nwd1bmkwRTU2B3VuaTBFMjkHdW5pMEUyOAd1bmkwRTBCB3VuaTBFMkEHdW5pMEU0Qw51bmkwRTRDLm5hcnJvdw11bmkwRTRDLnNtYWxsB3VuaTBFMTEHdW5pMEUxMgd1bmkwRTE3B3VuaTBFMTAMdW5pMEUxMC5sZXNzB3VuaTBFMTgHdW5pMEUxNgd1bmkwRTUzCXRpbGRlY29tYgd1bmkwRTBGDXVuaTBFMEYuc2hvcnQHdW5pMEUxNQd1bmkwRTUyB3VuaTAyQkMHdW5pMDJENwd1bmkyMDBCB3VuaTIwMEMHdW5pMjAwRAd1bmkyNUNDB3VuaTBFMjcHdW5pMEU0RQd1bmkwRTIyB3VuaTBFMEQMdW5pMEUwRC5sZXNzB3VuaTBFNTAAAQAB//8ADwABAAIADgAAAAAAAACcAAIAFwAFAAwAAQAPABAAAQATABQAAQAXABsAAQAdAB0AAQAfACMAAQAlADYAAwA4ADgAAQA6ADoAAQA7AEQAAwBGAEgAAQBLAEwAAwBNAFMAAQBcAF8AAwBhAGgAAwBrAG4AAQBwAHIAAwBzAHkAAQB7AHsAAwB8AH4AAQCFAIYAAQCHAIcAAwCIAIoAAQABAAIAAAAMAAAAIAABAAgAJQAmAEsATABhAGIAZwBoAAIABwAnADYAAAA7ADwAEABcAF8AEgBjAGYAFgBwAHIAGgB7AHsAHQCHAIcAHgAAAAEAAAAKACgAUAACREZMVAAOdGhhaQAOAAQAAAAA//8AAwAAAAEAAgADa2VybgAUbWFyawAabWttawAgAAAAAQAAAAAAAQABAAAAAgACAAMABAAKAbYFxgZ4AAIACAACAAoAfAABAB4ABAAAAAoANgA2ADwAbABWAFYAVgBWAFYAbAABAAoADgASAEUASQBXAFgAWQBbAGAAiwABAA3/9gAGAA3/9gAO//YAEv/2AEn/9gBqAAoAi//2AAUAOv/YAFH/9gB4/+wAhv/2AIj/4gABAGr/7AACAEQABAAAAFYAZgACAA0AAP/x//T/9f/2/+3/9v/jAAD/9v/2//b/+gAAAAAAAAAAAAAAAAAAAAD/7AAAAAAAAAAAAAEABwAOABIAVwBYAFkAWwBgAAEADgAFAAEAAAAAAAAAAQACACEABQAFAAMABgAGAAcABwAHAAIACAAIAAMACQAJAAEADAAMAAYAEAAQAAUAFAAUAAoAFwAXAAIAGAAYAAQAGQAZAAIAGgAaAAQAGwAbAAkAHwAfAAUAIQAhAAsARgBGAAEARwBHAAwASABIAAoASQBJAAgATQBNAAUAUABQAAMAUgBUAAEAawBrAAMAbABsAAQAbQBtAAIAbgBuAAsAcwBzAAkAdAB0AAYAdgB3AAcAeQB5AAEAfgB+AAYAiQCKAAEAiwCLAAgABAAAAAEACAABAAwAQAACAJ4BPAACAAgAJQA2AAAAOwA8ABIASwBMABQAXABfABYAYQBoABoAcAByACIAewB7ACUAhwCHACYAAgAPAAUADAAAAA8AEAAIABMAFAAKABcAGwAMAB0AHQARAB8AIwASADgAOAAXADoAOgAYAEYASAAZAE0AUwAcAGsAbgAjAHMAeQAnAHwAfgAuAIUAhgAxAIgAigAzACcAAAPGAAADzAABBSoAAQUSAAEFzgABBSoAAQUMAAEFzgABBSoAAQUYAAEFKgABBQYAAQXOAAEFKgABBQwAAQXOAAEFKgABBRIAAQUqAAEFDAAAA94AAAPSAAEFKgABBRIAAQUqAAEFEgAAA94AAAPYAAEFKgABBRIAAQUqAAEFGAAAA94AAAPkAAEFKgABBR4AAQXOAAEFJAABBSoANgHEAUYCTgDaASIA4AH6Aq4A5gDsAmwCfgJ4An4A8gD4AbIA/gEEAQoBEAEWARwBOgEiASgBLgIAATQBOgFAAUYBTAI8AVIBWAFeAAABZAFqAhIBpgJsAn4CeAFwAXYBfAGCAYgBjgK6AZQBmgGgAaYChAGsAbIBuAG+AnIBxAHKAdAB1gHcAeIB6AKuAe4B9AH6AgACBgIMAhICGAIeAiQCKgIwAjYCPAJCAkgCTgJUAloCYAJmAn4CbAJyAngCfgKEAooCkAKWApwCogKoAq4CtAK6AsACxgABAcQCGAABAd0CFgABAyQAAAABAzgCGAABAhcAAAABAg8CGAABAZQCGAABAicAAAABAd0CGAABAgYAAAABAgkCGAABAcYAAAABAb0AAAABAdECGAABAhsAAAABAcAAAAABAdQCGAABAhUAAAABAgoCGAABAfIAAAABAggAAAABAf0CGAABAhoAAAABAhEAAAABAigCGAABAgECHQABAf8AAAABAhUCGAABAYsAAAABAbcCGAABAzQAAAABAgwAAAABAgwCGAABAbcAAAABAdsCGAABAmQCGAABAjAAAAABAjACGAABAgoAAAABAfYAAAABAXoCGAABAY8AAAABAcACGAABAgn/QwABAfgCGAABAgn/XgABAfoAAAABAhkCGAABAgsAAAABAhACGAABAcQAAAABAe0CGAABAeoAAAABAeoCGAABAiMAAAABAhgCGAABAz8AAAABA1ICGAABAhAAAAABAgUCGAABAc3/QwABAdICGAABAasAAAABAd8CGAABAb4AAAABAdgCGAABAgkAAAABAgr/QwABAf8CGAABAgr/XgABAf4CGAAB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) format(\"truetype\");unicode-range:U+0E00-0E7F}\n@font-face{font-family:ReportThai;font-weight:600 900;src:url(data:font/ttf;base64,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AG8AUwBhAG4AcwBUAGgAYQBpAC0AQgBvAGwAZABOAG8AdABvACAAaQBzACAAYQAgAHQAcgBhAGQAZQBtAGEAcgBrACAAbwBmACAARwBvAG8AZwBsAGUAIABJAG4AYwAuAE0AbwBuAG8AdAB5AHAAZQAgAEkAbQBhAGcAaQBuAGcAIABJAG4AYwAuAE0AbwBuAG8AdAB5AHAAZQAgAEQAZQBzAGkAZwBuACAAVABlAGEAbQBEAGUAcwBpAGcAbgBlAGQAIABiAHkAIABNAG8AbgBvAHQAeQBwAGUAIABkAGUAcwBpAGcAbgAgAHQAZQBhAG0ALgBoAHQAdABwADoALwAvAHcAdwB3AC4AZwBvAG8AZwBsAGUALgBjAG8AbQAvAGcAZQB0AC8AbgBvAHQAbwAvAGgAdAB0AHAAOgAvAC8AdwB3AHcALgBtAG8AbgBvAHQAeQBwAGUALgBjAG8AbQAvAHMAdAB1AGQAaQBvAFQAaABpAHMAIABGAG8AbgB0ACAAUwBvAGYAdAB3AGEAcgBlACAAaQBzACAAbABpAGMAZQBuAHMAZQBkACAAdQBuAGQAZQByACAAdABoAGUAIABTAEkATAAgAE8AcABlAG4AIABGAG8AbgB0ACAATABpAGMAZQBuAHMAZQAsACAAVgBlAHIAcwBpAG8AbgAgADEALgAxAC4AIABUAGgAaQBzACAARgBvAG4AdAAgAFMAbwBmAHQAdwBhAHIAZQAgAGkAcwAgAGQAaQBzAHQAcgBpAGIAdQB0AGUAZAAgAG8AbgAgAGEAbgAgACIAQQBTACAASQBTACIAIABCAEEAUwBJAFMALAAgAFcASQBUAEgATwBVAFQAIABXAEEAUgBSAEEATgBUAEkARQBTACAATwBSACAAQwBPAE4ARABJAFQASQBPAE4AUwAgAE8ARgAgAEEATgBZACAASwBJAE4ARAAsACAAZQBpAHQAaABlAHIAIABlAHgAcAByAGUAcwBzACAAbwByACAAaQBtAHAAbABpAGUAZAAuACAAUwBlAGUAIAB0AGgAZQAgAFMASQBMACAATwBwAGUAbgAgAEYAbwBuAHQAIABMAGkAYwBlAG4AcwBlACAAZgBvAHIAIAB0AGgAZQAgAHMAcABlAGMAaQBmAGkAYwAgAGwAYQBuAGcAdQBhAGcAZQAsACAAcABlAHIAbQBpAHMAcwBpAG8AbgBzACAAYQBuAGQAIABsAGkAbQBpAHQAYQB0AGkAbwBuAHMAIABnAG8AdgBlAHIAbgBpAG4AZwAgAHkAbwB1AHIAIAB1AHMAZQAgAG8AZgAgAHQAaABpAHMAIABGAG8AbgB0ACAAUwBvAGYAdAB3AGEAcgBlAC4AaAB0AHQAcAA6AC8ALwBzAGMAcgBpAHAAdABzAC4AcwBpAGwALgBvAHIAZwAvAE8ARgBMAAIAAAAAAAD/nAAyAAAAAAAAAAAAAAAAAAAAAAAAAAAAjAAAAQIBAwEEAQUBBgEHAQgBCQEKAQsBDAENAQ4BDwEQAREBEgETARQBFQAQARYBFwEYARkBGgEbARwBHQEeAR8BIAEhASIBIwEkASUBJgEnASgBKQEqASsBLAEtAS4BLwEwATEBMgEzATQBNQE2ATcBOAE5AToBOwE8AT0BPgE/AUABQQFCAUMBRAFFAUYBRwFIAUkBSgFLAUwBTQFOAU8BUAFRAVIBUwFUAVUBVgFXAVgBWQFaAVsBXAFdAV4BXwFgAWEBYgFjAWQBZQFmAWcBaAFpAWoBawFsAW0BbgADAW8BcAFxAXIBcwF0AXUBdgF3AXgBeQF6AXsBfAF9AX4BfwGAAYEBggGDAYQBhQGGAYcBiAGJAYoCQ1IETlVMTAd1bmkwRTVBB3VuaTBFM0YHdW5pMEUxQQd1bmkwRTA4B3VuaTBFMEEHdW5pMEUwOQd1bmkwRTBDB3VuaTBFMEUNdW5pMEUwRS5zaG9ydAd1bmkwRTE0B3VuaTBFNTgHdW5pMEU1NQd1bmkwRTFEB3VuaTBFMUYHdW5pMEU0Rgd1bmkwRTU0B3VuaTBFMkIHdW5pMEUyRQd1bmkyMDEwB3VuaTBFMDIHdW5pMEUwNQd1bmkwRTAzB3VuaTBFMDQHdW5pMEUwNgd1bmkwRTVCB3VuaTBFMDEHdW5pMEU0NQd1bmkwRTJDDXVuaTBFMkMuc2hvcnQHdW5pMEUyNQd1bmkwRTI2DXVuaTBFMjYuc2hvcnQLdW5pMEUyNjBFNDUHdW5pMDMzMQt1bmkwMzMxLmFsdAd1bmkwRTRCDnVuaTBFNEIubmFycm93DXVuaTBFNEIuc21hbGwHdW5pMEU0OA51bmkwRTQ4Lm5hcnJvdw11bmkwRTQ4LnNtYWxsB3VuaTBFMzEOdW5pMEUzMS5uYXJyb3cHdW5pMEU0OQ51bmkwRTQ5Lm5hcnJvdw11bmkwRTQ5LnNtYWxsB3VuaTBFNEEOdW5pMEU0QS5uYXJyb3cNdW5pMEU0QS5zbWFsbAd1bmkwRTQ3DnVuaTBFNDcubmFycm93B3VuaTBFNDYHdW5pMEUyMQd1bmkwMEEwB3VuaTBFMDcHdW5pMEU0RA51bmkwRTRELm5hcnJvdxhuaWtoYWhpdF9tYWlDaGF0dGF3YXRoYWkfbmlraGFoaXRfbWFpQ2hhdHRhd2F0aGFpLm5hcnJvdxJuaWtoYWhpdF9tYWlFa3RoYWkZbmlraGFoaXRfbWFpRWt0aGFpLm5hcnJvdxNuaWtoYWhpdF9tYWlUaG90aGFpGm5pa2hhaGl0X21haVRob3RoYWkubmFycm93E25pa2hhaGl0X21haVRyaXRoYWkabmlraGFoaXRfbWFpVHJpdGhhaS5uYXJyb3cHdW5pMEU1OQd1bmkwRTEzB3VuaTBFMTkHdW5pMEUyRAd1bmkwRTUxB3VuaTBFMkYHdW5pMEUzQQ11bmkwRTNBLnNtYWxsB3VuaTBFMUUHdW5pMEUxQwd1bmkwRTIwB3VuaTBFMUIHdW5pMEUyMwd1bmkwRTI0DXVuaTBFMjQuc2hvcnQLdW5pMEUyNDBFNDUHdW5pMEUzMAd1bmkwRTMyB3VuaTBFNDEHdW5pMEU0NAd1bmkwRTQzB3VuaTBFMzMHdW5pMEU0MAd1bmkwRTM0DnVuaTBFMzQubmFycm93B3VuaTBFMzUOdW5pMEUzNS5uYXJyb3cHdW5pMEU0Mgd1bmkwRTM4DXVuaTBFMzguc21hbGwHdW5pMEUzNg51bmkwRTM2Lm5hcnJvdwd1bmkwRTM3DnVuaTBFMzcubmFycm93B3VuaTBFMzkNdW5pMEUzOS5zbWFsbAd1bmkwRTU3B3VuaTBFNTYHdW5pMEUyOQd1bmkwRTI4B3VuaTBFMEIHdW5pMEUyQQd1bmkwRTRDDnVuaTBFNEMubmFycm93DXVuaTBFNEMuc21hbGwHdW5pMEUxMQd1bmkwRTEyB3VuaTBFMTcHdW5pMEUxMAx1bmkwRTEwLmxlc3MHdW5pMEUxOAd1bmkwRTE2B3VuaTBFNTMJdGlsZGVjb21iB3VuaTBFMEYNdW5pMEUwRi5zaG9ydAd1bmkwRTE1B3VuaTBFNTIHdW5pMDJCQwd1bmkwMkQ3B3VuaTIwMEIHdW5pMjAwQwd1bmkyMDBEB3VuaTI1Q0MHdW5pMEUyNwd1bmkwRTRFB3VuaTBFMjIHdW5pMEUwRAx1bmkwRTBELmxlc3MHdW5pMEU1MAABAAH//wAPAAEAAgAOAAAAAAAAAJwAAgAXAAUADAABAA8AEAABABMAFAABABcAGwABAB0AHQABAB8AIwABACUANgADADgAOAABADoAOgABADsARAADAEYASAABAEsATAADAE0AUwABAFwAXwADAGEAaAADAGsAbgABAHAAcgADAHMAeQABAHsAewADAHwAfgABAIUAhgABAIcAhwADAIgAigABAAEAAgAAAAwAAAAgAAEACAAlACYASwBMAGEAYgBnAGgAAgAHACcANgAAADsAPAAQAFwAXwASAGMAZgAWAHAAcgAaAHsAewAdAIcAhwAeAAAAAQAAAAoAKABQAAJERkxUAA50aGFpAA4ABAAAAAD//wADAAAAAQACAANrZXJuABRtYXJrABpta21rACAAAAABAAAAAAABAAEAAAACAAIAAwAEAAoBtgXYBooAAgAIAAIACgB8AAEAHgAEAAAACgA2ADYAPABsAFYAVgBWAFYAVgBsAAEACgAOABIARQBJAFcAWABZAFsAYACLAAEADf/2AAYADf/2AA7/9gAS//YASf/2AGoACgCL//YABQA6/+QAUf/8AHj/8gCG//wAiP/uAAEAav/sAAIARAAEAAAAVgBmAAIADQAA//n/4P/5//b/8v/2//kAAP/2//z//P/6AAAAAAAAAAAAAAAAAAAAAP/2AAAAAAAAAAAAAQAHAA4AEgBXAFgAWQBbAGAAAQAOAAUAAQAAAAAAAAABAAIAIQAFAAUAAwAGAAYABwAHAAcAAgAIAAgAAwAJAAkAAQAMAAwABgAQABAABQAUABQACgAXABcAAgAYABgABAAZABkAAgAaABoABAAbABsACQAfAB8ABQAhACEACwBGAEYAAQBHAEcADABIAEgACgBJAEkACABNAE0ABQBQAFAAAwBSAFQAAQBrAGsAAwBsAGwABABtAG0AAgBuAG4ACwBzAHMACQB0AHQABgB2AHcABwB5AHkAAQB+AH4ABgCJAIoAAQCLAIsACAAEAAAAAQAIAAEADABAAAIAngE8AAIACAAlADYAAAA7ADwAEgBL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AAEAAAABAAgAAQAGAAEAAQAWAAoAHwAiACUALQA1ADsAPQA/AEEAQwBLAFIAXABeAGEAYwBlAGcAdgB8AIkAAwAAAAEACAABAu4ABQAQABYAHAAiACgAAgAoACkAAgArACwAAgAwADEAAgAzADQAAgBxAHIAAgAAAAEACAABAAgAAQAOAAEAAQBaAAIAOwBWAAQAAAABAAgAAQA2AAQADgAYACIALAABAAQAPQACADsAAQAEAD8AAgA7AAEABABBAAIAOwABAAQAQwACADsAAQAEACcAKgAvADIABgAAAAoAGgA8AFoAmADOAOAA/gEeAUYBeAADAAAAAQASAAEBGAABAAAABQABAAYACgAiAFIAdgB8AIkAAwABABIAAQD2AAAAAQAAAAUAAQAEAAsAIwBTAH0AAwABABIAAQIAAAAAAQAAAAUAAQAUACcAKgAtAC4ALwAyADUANgA7ADwAXABdAF4AXwBjAGQAZQBmAHAAhwADAAAAAQASAAEAGAABAAAABQABAAEAHwABAA0AJwAqAC0ALwAyADUAOwBcAF4AYwBlAHAAhwADAAEAbgABAVQAAAABAAAABgADAAEAXAABABIAAAABAAAABQABAAQAPQA/AEEAQwADAAEAEgABAVwAAAABAAAABwABAAUAKAArADAAMwBxAAMAAgAUAB4AAQE8AAAAAQAAAAgAAQADAEsAYQBnAAEAAwAPABAAUAADAAEAEgABACIAAAABAAAABQABAAYALgA2AF0AXwBkAGYAAQAGAC0ANQBcAF4AYwBlAAMAAQASAAEAHAAAAAEAAAAFAAEAAwAJAEYAdAABAAEAJQABAAAAAQAIAAIAOgAaAAsAIAAjACYAKQAsAC4AMQA0ADYAPgBAAEIARABMAFMAXQBfAGIAZABmAGgAcgB3AH0AigABABoACgAfACIAJQAnACoALQAvADIANQA9AD8AQQBDAEsAUgBcAF4AYQBjAGUAZwBwAHYAfACJAAEAAAABAAgAAQAGAAEAAQAMACcAKgAtAC8AMgA1ADsAXABeAGMAZQBwAAEAAAABAAgAAQAUAAIAAQAAAAEACAABAAYAAQABAAUAJwAqAC8AMgBwAAQAAAABAAgAAQAeAAIACgAUAAEABAAkAAIAHgABAAQAVAACAB4AAQACACIAUgAAAAEAAAAA) format(\"truetype\");unicode-range:U+0E00-0E7F}\n" + `
+@page{size:A4 portrait;margin:14mm 12mm 15mm}*{box-sizing:border-box}body{margin:0;background:#e8edf3;color:#18334c;font:11px/1.5 ReportThai,"Segoe UI",Tahoma,Arial,sans-serif}main{max-width:210mm;margin:12px auto;background:white;padding:14mm;box-shadow:0 3px 18px #152d4620}.toolbar{max-width:210mm;margin:12px auto;text-align:right}.toolbar button{background:#075c78;color:white;padding:10px 20px;border:0;border-radius:5px;font-weight:bold;cursor:pointer}header{border-top:5px solid #12344e;padding-top:13px;border-bottom:1px solid #97adbf;margin-bottom:19px}.brand{font-weight:800;color:#153a58;font-size:16px;letter-spacing:.6px}.brand span{font-size:8px;margin-left:10px;color:#536e81}.kicker{font-size:8px;letter-spacing:1.2px;color:#08748a;margin:15px 0 3px}h1{font-size:23px;line-height:1.25;margin:0 0 14px;overflow-wrap:anywhere}.meta{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;background:#f0f5f8;padding:11px;margin-bottom:10px;font-size:9px;color:#526b7c}.meta b{display:block;color:#18334c;font-size:11px;overflow-wrap:anywhere}section{margin:17px 0}h2{font-size:14px;line-height:1.35;color:#123a56;border-left:3px solid #138399;padding-left:8px;margin:0 0 10px;break-after:avoid}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:7px;margin:0 0 12px;break-inside:avoid}.cards div{border:1px solid #c9d9e5;border-top:3px solid #137d91;border-radius:3px;padding:10px;background:#f6f9fb}.cards small{display:block;color:#536b7e;font-size:9px}.cards strong{display:block;font-size:17px;color:#12344e;overflow-wrap:anywhere;margin-top:4px;font-variant-numeric:tabular-nums}table{border-collapse:collapse;width:100%;table-layout:auto;font-size:9.5px;line-height:1.4;font-variant-numeric:tabular-nums}thead{display:table-header-group}th{text-align:left;background:#183d58;color:#fff;padding:7px 5px;font-weight:600}td{padding:7px 5px;border-bottom:1px solid #d2dee6;vertical-align:top;overflow-wrap:anywhere;word-break:break-word}td:nth-child(2){min-width:70px}tbody tr:nth-child(even){background:#f2f6f9}tr,tfoot{break-inside:avoid}tfoot{font-weight:bold;border-top:2px solid #164660;background:#eaf2f7}td .metric{display:block;color:#52697b;font-size:8px;white-space:normal}.PASS{color:#006747;font-weight:bold}.FAIL{color:#a51f35;font-weight:bold}.ERROR{color:#895600;font-weight:bold}.note{font-size:9px;color:#526778;line-height:1.55;background:#f2f6f9;border-left:2px solid #91aab9;padding:8px 10px;break-inside:avoid}.distribution{font-size:10px}.sign{display:grid;grid-template-columns:1fr 1fr;gap:22px;break-inside:avoid}.sign div{border:1px solid #c9d9e5;padding:12px;overflow-wrap:anywhere}.sign p{margin:16px 0}.basis p{margin:5px 0}footer{border-top:1px solid #9eb0bf;color:#526b7e;font-size:8px;padding:9px 0;overflow-wrap:anywhere}@media print{body{background:white}main{max-width:none;margin:0;padding:0;box-shadow:none}.toolbar{display:none}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}@media screen and (max-width:600px){main{margin:0;padding:14px}.meta,.sign{grid-template-columns:1fr}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}table{font-size:8px}}
 .q-basis{margin:0 0 8px;color:#526b7c;font-size:9px;line-height:1.5;break-after:avoid}
 .quality-table{table-layout:fixed;font-size:8.5pt;line-height:1.35}
 .quality-table th,.quality-table td{padding:7px 4px;vertical-align:middle;word-break:normal;overflow-wrap:anywhere}
@@ -671,6 +1127,13 @@ function aoiToRaster(polygons,source,r){const f=r.fd||{},g=r.geo||{},target=g.GT
 
 // Bilingual, local contextual help. No changes to calculation or input values.
 const parameterHints={
+fpNoData:["THEOS excludes a pixel when all data bands are zero, including NIR. An explicit nonzero NoData tag takes priority. File tags only keeps untagged zeros.","THEOS ตัดพิกเซลที่ทุกแบนด์รวม NIR เป็นศูนย์ ถ้าไฟล์กำหนด NoData ค่าอื่นจะใช้ค่าที่กำหนดก่อน เลือกเฉพาะค่าที่ระบุในไฟล์เพื่อเก็บศูนย์ที่ไม่มีแท็ก"],
+cropNoDataRule:["THEOS excludes a pixel when all data bands are zero, including NIR. An explicit nonzero NoData tag takes priority. File tags only keeps untagged zeros.","THEOS ตัดพิกเซลที่ทุกแบนด์รวม NIR เป็นศูนย์ ถ้าไฟล์กำหนด NoData ค่าอื่นจะใช้ค่าที่กำหนดก่อน เลือกเฉพาะค่าที่ระบุในไฟล์เพื่อเก็บศูนย์ที่ไม่มีแท็ก"],
+qcNoDataRule:["THEOS excludes a pixel when all data bands are zero, including NIR. An explicit nonzero NoData tag takes priority. File tags only keeps untagged zeros.","THEOS ตัดพิกเซลที่ทุกแบนด์รวม NIR เป็นศูนย์ ถ้าไฟล์กำหนด NoData ค่าอื่นจะใช้ค่าที่กำหนดก่อน เลือกเฉพาะค่าที่ระบุในไฟล์เพื่อเก็บศูนย์ที่ไม่มีแท็ก"],
+
+fpKind:['Full scan traces valid pixel edges. Fast bounds reads the corners for planning only.','สแกนเต็มภาพเพื่อตัดขอบดำ กรอบด่วนใช้วางแผนและรวมพื้นที่ไม่มีข้อมูล'],
+fpRole:['Source creates a Reserved draft. SR output creates a Pending QC draft linked by filename.','ภาพต้นฉบับสร้างร่างจองพื้นที่ ผลลัพธ์ SR สร้างร่างรอตรวจ QC พร้อมชื่อไฟล์ในคลัง'],
+
 budget:["Optional area budget to compare against the per-job sum. Local only.","ใส่โควตาพื้นที่เพื่อเทียบกับผลรวมรายงาน เก็บเฉพาะในหน้าต่างนี้"],
 pickFilter:["Search files listed directly inside the connected Archive folder.","ค้นหาเฉพาะไฟล์ที่อยู่ในโฟลเดอร์ Archive ที่เชื่อมต่อ"],
 driveClient:["Google Cloud OAuth web client ID, not a secret.", "OAuth client ID จาก Google Cloud ไม่ใช่รหัสลับ"],
@@ -837,190 +1300,1921 @@ function initComparison(){
 
 
 
-// Validity: all data bands finite and not explicit NoData, alpha > 0.
-// Zero without metadata remains valid. Count pixels once, independent of bands.
-function validRule(r){
- const extras=Array.from(r.fd?.ExtraSamples||[]),alpha=extras.findIndex(x=>x===1||x===2),ai=alpha<0?-1:r.n-extras.length+alpha;
- const nd=r.im?.getGDALNoData?.();
- if(r.fd?.GDAL_NODATA!==undefined&&(nd===undefined||Number.isNaN(nd)&&!/nan/i.test(String(r.fd.GDAL_NODATA))))throw Error('Unrecognized NoData');
- return (a,i)=>{for(let j=0;j<r.n;j++){const v=a[i*r.n+j];if(!Number.isFinite(v)|| (j===ai?v<=0:nd!==null&&nd!==undefined&&v===nd))return false}return true};
-}
-async function scanValid(r,box=[0,0,r.w,r.h],shape=null,collect=false,progress=()=>{},windows=[]){
- const [x,y,w,h]=box;if(![x,y,w,h].every(Number.isInteger)||x<0||y<0||w<1||h<1||x+w>r.w||y+h>r.h)throw Error('Invalid pixel window');
- if(r.hasInternalMask)throw Error('Internal TIFF mask not supported; export an explicit NoData or alpha mask first');
- const c=coverage(r),ok=validRule(r),bands=Array.from({length:r.n},(_,i)=>i),step=Math.max(1,Math.min(64,Math.floor(2e6/(w*r.n))));
- let pixels=0,evaluated=0,rects=[],active=new Map(),overflow=false;
- for(let row=0;row<h;row+=step){
- const hh=Math.min(step,h-row),a=r.bitmap?await bitmapValidity(r,x,y+row,w,hh):await read(r,x,y+row,w,hh,bands);
- for(let j=0;j<hh;j++){
- const yy=y+row+j,next=new Map();let start=-1;
- for(let k=0;k<=w;k++){
- const xx=x+k,v=k<w&&(!shape||shapeContains(shape,xx+.5,yy+.5))&&(r.bitmap?a[j*w+k]>0:ok(a,j*w+k));
- if(v){pixels++;if(windows.length&&windows.some(s=>xx>=s.x&&xx<s.x+s.w&&yy>=s.y&&yy<s.y+s.h))evaluated++;if(start<0)start=xx}
- else if(start>=0){if(collect&&!overflow){let key=start+','+xx,rec=active.get(key)||[start,yy,xx,yy];rec[3]=yy+1;next.set(key,rec);if(!active.has(key))rects.push(rec);if(rects.length>20000){overflow=true;rects=[];next.clear()}}start=-1}
- }active=next;
- }progress((row+hh)/h);if(collect)await new Promise(z=>setTimeout(z,0));
- }
- return {pixels,gridPixels:w*h,noDataPixels:w*h-pixels,areaKm2:c.pixelAreaM2==null?null:pixels*c.pixelAreaM2/1e6,pixelAreaM2:c.pixelAreaM2,crs:c.crs,evaluatedValidPixels:windows.length?evaluated:null,rects,overflow};
-}
-async function bitmapValidity(r,x,y,w,h){const c=new OffscreenCanvas(w,h),ctx=c.getContext('2d');ctx.drawImage(r.bitmap,x,y,w,h,0,0,w,h);let a=ctx.getImageData(0,0,w,h).data,o=new Uint8Array(w*h);for(let i=0;i<o.length;i++)o[i]=a[i*4+3];return o}
-function pixelToLonLat(r,x,y){let f=r.fd||{},g=r.geo||{},code=g.ProjectedCSTypeGeoKey||g.GeographicTypeGeoKey;if(!supportedAOICRS(code))throw Error('Unsupported / missing CRS: WGS84, UTM WGS84 or Web Mercator required');let shift=g.GTRasterTypeGeoKey===2?.5:0;x-=shift;y-=shift;let t=f.ModelTransformation,s=f.ModelPixelScale,p=f.ModelTiepoint,xy;if(t?.length>=16)xy=[t[0]*x+t[1]*y+t[3],t[4]*x+t[5]*y+t[7]];else if(s?.length>=2&&p?.length>=6)xy=[p[3]+(x-p[0])*s[0],p[4]-(y-p[1])*s[1]];else throw Error('Missing affine georeferencing');return projectAOIPoint(xy,code,4326)}
 
-// Give adjacent strips identical vertices before transforming them. Otherwise a long
-// projected edge can curve slightly differently from shorter edges on the next row.
-function stripBoundaries(rects) {
- const rows=new Map(),cols=new Map()
- function insert(map,k,x){
-  if(!map.has(k))map.set(k,new Set())
-  map.get(k).add(x)
- }
- for(const [x,y,X,Y] of rects)for(let h of [y,Y])for(let v of [x,X]){
-  insert(rows,h,v);insert(cols,v,h)
- }
- for(const table of [rows,cols])for(const [k,points] of table)table.set(k,[...points].sort((a,b)=>a-b))
- function inside(arr,lo,hi){
-  let i=0,r=arr.length
-  while(i<r){let j=(i+r)>>>1;if(arr[j]<=lo)i=j+1;else r=j}
-  let out=[]
-  while(i<arr.length&&arr[i]<hi)out.push(arr[i++])
-  return out
- }
- return ([x,y,X,Y])=>[
-  [x,y],...inside(cols.get(x),y,Y).map(v=>[x,v]),
-  [x,Y],...inside(rows.get(Y),x,X).map(u=>[u,Y]),
-  [X,Y],...inside(cols.get(X),y,Y).reverse().map(v=>[X,v]),
-  [X,y],...inside(rows.get(y),x,X).reverse().map(u=>[u,y]),[x,y]
- ]
-}
-function makeFootprint(r,scan,props){
- if(scan.overflow)throw Error('Footprint exceeds 20,000 rectangles. Choose a smaller area or simplify in GIS. Pixel count is still exact.')
- if(!scan.rects.length)throw Error('No valid pixels')
- const boundary=stripBoundaries(scan.rects)
- const properties={...props,validPixels:scan.pixels,validAreaKm2:scan.areaKm2}
- return {type:'FeatureCollection',features:scan.rects.map(rect=>({
-  type:'Feature',properties,geometry:{type:'Polygon',coordinates:[boundary(rect).map(p=>pixelToLonLat(r,...p))]}
- }))}
-}
-
-
-
-
-
-
-
-
-
-
-
-
-const $=id=>document.getElementById(id),tr=(e,h)=>$('lang').value==='TH'?h:e,esc=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let r=null,preview=null,selected=[],rows=[],worker=null,sources={},current=null,drag=null;
-const advice=[['Inspect unnatural textures, ringing, source scene type and SR settings.','ตรวจพื้นผิวเทียม ขอบภาพ ประเภทพื้นที่ และพารามิเตอร์ SR'],['Inspect blur, noise, oversmoothing and sharpening.','ตรวจความเบลอ สัญญาณรบกวน ภาพเรียบและคมเกินไป'],['Inspect local blocks, seams, ringing and noise.','ตรวจบล็อก รอยต่อ ขอบภาพ และสัญญาณรบกวน']];
-function lang(){$('manualLink').href='./manual.html#'+$('lang').value.toLowerCase();shapeControls();$('modelStatus').textContent=validModels(window.QC_MODELS)?tr('Trained NIQE and BRISQUE models loaded.','โหลดโมเดล NIQE และ BRISQUE แล้ว'):tr('NIQE / BRISQUE not loaded. Run QC will download trained parameters automatically.','ยังไม่มีโมเดล NIQE / BRISQUE เมื่อเริ่ม QC จะดาวน์โหลดพารามิเตอร์จริงอัตโนมัติ');document.documentElement.lang=$('lang').value.toLowerCase();document.querySelectorAll('[data-en]').forEach(e=>e.textContent=e.dataset[$('lang').value.toLowerCase()]);render();fileInfo();draw();updateThemeLabel()}
-// Always start in English. Language changes are scoped to the current page.
-$('lang').value='EN';
-$('lang').onchange=lang;
-document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>{x.classList.toggle('active',x===b);x.setAttribute('aria-selected',String(x===b))});document.querySelectorAll('.panel').forEach(x=>x.hidden=x.id!==b.dataset.tab);document.body.dataset.page=b.dataset.tab;window.scrollTo(0,0)});
-function download(blob,name){let url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000)}
-function coords(){return ['x','y','cw','ch'].map(k=>Number($(k).value))}
-function setcoords(v){['x','y','cw','ch'].forEach((k,i)=>$(k).value=v[i]);draw()}
-let shape=null,points=[],polygonDone=false;
-let lastValid=null;
-function recordInventory(src,box,mask,pixels){
- lastValid={src,box:box.join(','),mask:JSON.stringify(mask),pixels};
-}
-let baseRaw=null,baseCanvas=null,baseW=0,baseH=0,baseBands=[],ranges=[],nodata=null,view={zoom:1,cx:0,cy:0},mode='crop',highTile=null,timer=null,serial=0,exporting=false;
-const canvas=()=>$('preview'),transform=()=>viewTransform(canvas().width,canvas().height,r.w,r.h,view.zoom,view.cx,view.cy);
-function displayImage(a,w,h){let c=document.createElement('canvas');c.width=w;c.height=h;c.getContext('2d').putImageData(new ImageData(renderPreview(a,baseBands.length,ranges,+$('gamma').value,+$('brightness').value,nodata),w,h),0,0);return c}
-function updateStretch(recalc=true){if(!r||!baseRaw)return;if(recalc)ranges=previewRanges(baseRaw,baseBands.length,nodata,+$('stretch').value);baseCanvas=displayImage(baseRaw,baseW,baseH);if(highTile)highTile.canvas=displayImage(highTile.raw,highTile.pw,highTile.ph);$('gammaVal').value=(+$('gamma').value).toFixed(2);$('brightnessVal').value=$('brightness').value;draw()}
-function draw(){if(!r||!baseCanvas)return;let c=canvas(),ctx=c.getContext('2d'),t=transform();ctx.fillStyle='#122c3c';ctx.fillRect(0,0,c.width,c.height);ctx.imageSmoothingEnabled=t.s<1;ctx.drawImage(baseCanvas,t.tx,t.ty,r.w*t.s,r.h*t.s);if(highTile){let {x,y,w,h,canvas}=highTile;ctx.drawImage(canvas,t.tx+x*t.s,t.ty+y*t.s,w*t.s,h*t.s)}
- let [x,y,w,h]=coords(),kind=$('cropShape').value;ctx.strokeStyle='#00e9ff';ctx.lineWidth=2.5;ctx.fillStyle='#00e9ff22';
- if(kind==='rect')ctx.strokeRect(t.tx+x*t.s,t.ty+y*t.s,w*t.s,h*t.s);
- else if(kind==='circle'&&shape){ctx.beginPath();ctx.arc(t.tx+shape.cx*t.s,t.ty+shape.cy*t.s,shape.radius*t.s,0,Math.PI*2);ctx.fill();ctx.stroke()}
- else if(kind==='aoi'&&shape){ctx.save();ctx.beginPath();ctx.rect(t.tx,t.ty,r.w*t.s,r.h*t.s);ctx.clip();for(const poly of shape.polygons){ctx.beginPath();for(const ring of poly){ring.forEach(([px,py],i)=>i?ctx.lineTo(t.tx+px*t.s,t.ty+py*t.s):ctx.moveTo(t.tx+px*t.s,t.ty+py*t.s));ctx.closePath()}ctx.fill('evenodd');ctx.stroke()}ctx.restore()}
- else if(kind==='polygon'&&points.length){ctx.beginPath();points.forEach(([px,py],i)=>i?ctx.lineTo(t.tx+px*t.s,t.ty+py*t.s):ctx.moveTo(t.tx+px*t.s,t.ty+py*t.s));if(polygonDone){ctx.closePath();ctx.fill()}ctx.stroke();ctx.fillStyle='#00e9ff';points.forEach(([px,py])=>{ctx.beginPath();ctx.arc(t.tx+px*t.s,t.ty+py*t.s,4,0,Math.PI*2);ctx.fill()})}
- let g=geoInfo(r),valid=[x,y,w,h].every(Number.isInteger)&&x>=0&&y>=0&&w>0&&h>0&&x+w<=r.w&&y+h<=r.h&&(kind==='rect'||(shape&&(kind!=='polygon'||polygonDone)));
- let area=kind==='rect'?w*h:shape?shapeArea(shape):0;
- $('area').textContent=valid&&kind==='aoi'?tr('Bounding grid: ','กริดครอบ: ')+(w*h).toLocaleString('en-US')+' px'+(g.projected&&g.area?' · '+(w*h*g.area/1e6).toFixed(6)+' km²':'')+' | '+tr('Exact shape pixels shown after mask export.','จำนวนพิกเซลในขอบเขตจะแสดงหลังส่งออก Mask'):valid?(tr('Grid before NoData: ','กริดก่อนหัก NoData ')+(kind==='rect'?'':'≈ ')+Math.round(area).toLocaleString('en-US')+' px'+(g.projected&&g.area?' · '+(area*g.area/1e6).toFixed(6)+' km²':'')+(kind!=='rect'?tr(' | Bounding grid: ',' | กริดครอบ: ')+(w*h).toLocaleString('en-US')+' px':'')+(kind==='circle'?' | R = '+shape.radius.toFixed(1)+' px':kind==='polygon'?' | '+points.length+' '+tr('vertices','จุดยอด'):'')):tr('Draw a valid crop region.','วาดพื้นที่ตัดให้สมบูรณ์');
- if(valid&&lastValid?.src===r&&lastValid.box===[x,y,w,h].join(',')&&lastValid.mask===JSON.stringify(kind!=='rect'&&$('maskMode').value==='mask'?shape:null)){
- const n=lastValid.pixels;
- $('area').textContent=tr('Valid pixels: ','พิกเซลที่มีข้อมูล ')+n.toLocaleString('en-US')+' px'+(g.projected&&g.area?' · '+(n*g.area/1e6).toFixed(6)+' km²':'');
- }
- $('exportCrop').disabled=exporting||!valid;$('cropGeo').disabled=$('cropMap').disabled=exporting||!valid||!r.im;$('zoomLevel').textContent=Math.round(view.zoom*100)+'%';$('finishPolygon').disabled=polygonDone||!validPolygon(points);$('undoPoint').disabled=!points.length;shapeControls()}
-function shapeControls(){let kind=$('cropShape').value,masked=kind!=='rect'&&$('maskMode').value==='mask';$('polygonTools').hidden=kind!=='polygon';$('aoiTools').hidden=kind!=='aoi';$('shapeExport').hidden=kind==='rect';$('nodataWrap').hidden=!masked||!r?.im;['x','y','cw','ch'].forEach(k=>$(k).readOnly=kind!=='rect');$('shapeHint').textContent=kind==='aoi'?tr('Load polygon boundary files in the source CRS. Verify overlay before export.','โหลดไฟล์ขอบเขต Polygon พร้อม CRS ต้นทาง ตรวจแนวซ้อนก่อนส่งออก'):kind==='circle'?tr('Drag from centre to radius (in source pixels).','ลากจากจุดศูนย์กลางเพื่อกำหนดรัศมี (พิกเซลต้นฉบับ)'):kind==='polygon'?tr('Click vertices, then Finish polygon. Undo removes the last vertex; Reset clears the shape.','คลิกจุดยอด แล้วกดปิดรูปหลายเหลี่ยม ย้อนจุดเพื่อลบจุดล่าสุด คืนกรอบเพื่อล้างรูป'):tr('Drag a rectangle or enter exact pixel bounds.','ลากกรอบสี่เหลี่ยมหรือกรอกพิกัดพิกเซล')}
-function resetShape(){$('aoiStatus').textContent='';drag=null;shape=null;points=[];polygonDone=false;if(r)setcoords($('cropShape').value==='rect'?[0,0,r.w,r.h]:[0,0,0,0]);shapeControls()}
-$('cropShape').onchange=()=>{setMode('crop');resetShape()};$('maskMode').onchange=()=>{shapeControls();draw()};
-$('finishPolygon').onclick=()=>{if(!validPolygon(points))return;polygonDone=true;shape={type:'polygon',points:points.map(p=>p.slice())};setcoords(shapeBounds(shape))};
-$('undoPoint').onclick=()=>{points.pop();polygonDone=false;shape=null;setcoords([0,0,0,0])};
-$('importAOI').onclick=async()=>{let source=r,status=$('aoiStatus');if(!source?.im||!baseCanvas){status.textContent=tr('Open a georeferenced GeoTIFF first.','เปิด GeoTIFF ที่มีพิกัดก่อน');return}let files=Array.from($('aoiFiles').files),main=files.filter(f=>/\.(geojson|json|kml|shp)$/i.test(f.name));if(main.length!==1){status.textContent=tr('Select exactly one GeoJSON, KML or SHP file.','เลือกไฟล์ GeoJSON, KML หรือ SHP เพียงหนึ่งไฟล์');return}let f=main[0];if(f.size>30*1024*1024){status.textContent=tr('Boundary file exceeds 30 MiB; simplify it first.','ไฟล์ขอบเขตเกิน 30 MiB กรุณาลดความซับซ้อนก่อน');return}$('importAOI').disabled=true;status.textContent=tr('Reading boundary…','กำลังอ่านขอบเขต…');try{let data;if(/\.shp$/i.test(f.name)){let prj=files.find(x=>x.name.toLowerCase()===f.name.replace(/\.shp$/i,'.prj').toLowerCase()),manual=$('aoiEPSG').value.trim(),epsg=manual?Number(manual):prj?parsePrj(await prj.text()):null;if(!supportedAOICRS(epsg))throw Error('SHP requires a supported .prj or verified source EPSG');if(manual&&prj&&parsePrj(await prj.text())!==epsg)throw Error('Manual EPSG conflicts with .prj');data={polygons:parseShapefile(await f.arrayBuffer()),epsg}}else data=/\.kml$/i.test(f.name)?parseKML(await f.text()):parseGeoJSON(await f.text());let next=aoiToRaster(data.polygons,data.epsg,source);if(!aoiHasPixels(next))throw Error('No AOI pixel centres overlap the image');if(r!==source||$('cropShape').value!=='aoi')return;shape=next;setcoords(shapeBounds(shape));setMode('pan');status.textContent=f.name+' · EPSG:'+data.epsg+' · '+data.polygons.length+' '+tr('polygon(s) loaded','รูปหลายเหลี่ยม');}catch(e){if(r===source&&$('cropShape').value==='aoi'){shape=null;setcoords([0,0,0,0]);status.textContent=tr('Boundary not loaded: ','นำเข้าขอบเขตไม่สำเร็จ: ')+e.message}}finally{$('importAOI').disabled=false}};
-function canvasPoint(e){let c=canvas(),b=c.getBoundingClientRect();return [(e.clientX-b.left)/b.width*c.width,(e.clientY-b.top)/b.height*c.height]}
-function scheduleDetail(){clearTimeout(timer);let id=++serial;if(view.zoom<=1){highTile=null;draw();return}timer=setTimeout(async()=>{try{let src=r,t=transform(),c=canvas(),q=visibleDetail(c.width,c.height,src.w,src.h,t);if(!q)return;let {x,y,w,h,pw,ph}=q;let raw=await read(src,x,y,w,h,baseBands,pw,ph);if(id!==serial||r!==src)return;highTile={x,y,w,h,pw,ph,raw,canvas:displayImage(raw,pw,ph)};draw()}catch(e){/* Base preview still available. */}},180)}
-function fit(){if(!r)return;view={zoom:1,cx:r.w/2,cy:r.h/2};highTile=null;serial++;draw()}
-function zoom(mult,px=canvas().width/2,py=canvas().height/2){if(!r||!baseCanvas)return;let next=Math.max(1,Math.min(24,view.zoom*mult));if(next===1)return fit();view=zoomAround(view,next,px,py,canvas().width,canvas().height,r.w,r.h);draw();scheduleDetail()}
-function setMode(m){mode=m;canvas().style.cursor=m==='pan'?'grab':'crosshair';$('cropMode').className=m==='crop'?'primary':'secondary';$('panMode').className=m==='pan'?'primary':'secondary'}
-$('zoomIn').onclick=()=>zoom(1.35);$('zoomOut').onclick=()=>zoom(1/1.35);$('fitView').onclick=fit;$('cropMode').onclick=()=>setMode('crop');$('panMode').onclick=()=>setMode('pan');canvas().addEventListener('wheel',e=>{if(!r)return;e.preventDefault();let [x,y]=canvasPoint(e);zoom(Math.exp(-e.deltaY*.0015),x,y)},{passive:false});
-canvas().onpointerdown=e=>{if(!r||!baseCanvas||![0,1,2].includes(e.button))return;let [x,y]=canvasPoint(e),pan=mode==='pan'||$('cropShape').value==='aoi'||e.button!==0||e.shiftKey;if(!pan&&$('cropShape').value==='polygon'){if(!polygonDone&&points.length<500){let p=imagePoint(x,y,transform(),r.w,r.h).map(Math.round);if(!points.some(q=>q[0]===p[0]&&q[1]===p[1]))points.push(p);draw()}return}drag=pan?{pan:true,x,y,cx:view.cx,cy:view.cy,s:transform().s}:{pan:false,start:imagePoint(x,y,transform(),r.w,r.h)};e.currentTarget.setPointerCapture(e.pointerId)};
-canvas().onpointermove=e=>{if(!drag||!r)return;let [x,y]=canvasPoint(e);if(drag.pan){view.cx=Math.max(0,Math.min(r.w,drag.cx-(x-drag.x)/drag.s));view.cy=Math.max(0,Math.min(r.h,drag.cy-(y-drag.y)/drag.s));draw();scheduleDetail()}else{let p=imagePoint(x,y,transform(),r.w,r.h),a=drag.start;if($('cropShape').value==='circle'){let cx=a[0],cy=a[1],radius=Math.min(Math.hypot(p[0]-cx,p[1]-cy),cx,cy,r.w-cx,r.h-cy);shape=radius>0?{type:'circle',cx,cy,radius}:null;setcoords(shape?shapeBounds(shape):[0,0,0,0]);return}let xx=Math.round(Math.min(p[0],a[0])),yy=Math.round(Math.min(p[1],a[1])),xe=Math.round(Math.max(p[0],a[0])),ye=Math.round(Math.max(p[1],a[1]));setcoords([xx,yy,xe-xx,ye-yy])}};
-canvas().onpointerup=()=>drag=null;canvas().onpointercancel=()=>drag=null;canvas().oncontextmenu=e=>e.preventDefault();
-['x','y','cw','ch'].forEach(k=>$(k).oninput=draw);$('resetCrop').onclick=resetShape;$('stretch').onchange=()=>updateStretch(true);$('gamma').oninput=$('brightness').oninput=()=>updateStretch(false);$('resetDisplay').onclick=()=>{$('stretch').value='2';$('gamma').value='1.25';$('brightness').value='0';updateStretch(true)};
-async function checks(fileRaster){if(!fileRaster.im){$('checks').textContent=tr('PNG / JPEG is not a georeferenced NaraSpace input. Preview and QC only; crop exports PNG.','PNG / JPEG ไม่ใช่ข้อมูล GeoTIFF สำหรับ NaraSpace เปิดดู ตรวจ QC และตัดออกเป็น PNG ได้');return}let c=await preflight(fileRaster);$('checks').innerHTML=c.map(([k,v])=>'<div class="check '+(v?'pass':'fail')+'">'+(v?'✓':'✕')+' '+esc(k)+'</div>').join('')+'<div class="check error">⚠ TIFF header range: REVIEW</div>'}
-let openSeq=0;
-$('cropFile').onchange=async()=>{let f=$('cropFile').files[0];if(!f)return;let seq=++openSeq;lastValid=null;try{$('cropMsg').textContent='Loading…';$('exportCrop').disabled=$('cropGeo').disabled=$('cropMap').disabled=true;serial++;highTile=null;baseCanvas=null;baseRaw=null;let src=await openRaster(f);if(seq!==openSeq){src.bitmap?.close();return}if(r?.bitmap)r.bitmap.close();r=src;let p=Math.min(1,1600/Math.max(r.w,r.h));baseW=Math.max(1,Math.round(r.w*p));baseH=Math.max(1,Math.round(r.h*p));baseBands=r.n>=3?[0,1,2]:[0];nodata=r.im?.getGDALNoData()??null;let raw=await previewRaster(r,baseBands,baseW,baseH);if(seq!==openSeq)return;baseRaw=raw;view={zoom:1,cx:r.w/2,cy:r.h/2};$('empty').hidden=true;let bits=geoInfo(r).bits[0]||8;$('srcInfo').textContent=f.name+' · '+r.w+' × '+r.h+' · '+r.n+' bands · '+bits+'-bit';$('outputDepth').value='native';$('outputDepth').disabled=!r.im||![8,16].includes(bits);$('depthWrap').hidden=!r.im;$('maskNoData').value=Number.isInteger(nodata)?nodata:0;resetShape();updateStretch(true);await checks(r);$('cropMsg').textContent=''}catch(e){if(seq!==openSeq)return;r=null;baseCanvas=null;baseRaw=null;canvas().getContext('2d').clearRect(0,0,canvas().width,canvas().height);$('empty').hidden=false;$('exportCrop').disabled=true;$('cropMsg').textContent=e.message}};
-$('exportCrop').onclick=async()=>{if(!r||exporting)return;let source=r;try{exporting=true;$('exportCrop').disabled=$('cropGeo').disabled=$('cropMap').disabled=true;$('cropFile').disabled=true;$('cropProgress').hidden=false;let box=coords(),kind=$('cropShape').value,masked=kind!=='rect'&&$('maskMode').value==='mask',activeShape=masked?shape:null,stem=source.file.name.replace(/\.[^.]+$/,'');if(!source.im){let blob=await cropBitmap(source,...box,activeShape);download(blob,stem+'_'+kind+(masked?'_mask':'_crop')+'.png');$('cropMsg').textContent=tr('Saved PNG crop (no georeferencing).','บันทึก PNG แล้ว (ไม่มีพิกัดภูมิศาสตร์)')}else{let depth=$('outputDepth').value,fill=Number($('maskNoData').value);if(masked&&(!$('maskNoData').value.trim()|| (Number.isInteger(nodata)&&fill!==nodata)))throw Error(tr('Use the original NoData value if present.','ใช้ค่า NoData เดิมหากมี'));let res=await cropTiff(source,...box,v=>$('cropProgress').value=v,{outputDepth:depth,shape:activeShape,noData:fill}),name=stem+'_'+kind+(masked?'_mask':'_crop')+(depth==='native'?'':'_'+depth+'bit')+'.tif';recordInventory(source,box,activeShape,res.validPixels);download(res.blob,name);$('cropMsg').textContent='Saved '+name+' | Min DN: '+res.mins.join(', ')+' | Max DN: '+res.maxs.join(', ');await checks(await openRaster(new File([res.blob],name)));if(masked){$('cropMsg').textContent+=' | '+tr('Selected pixels: ','พิกเซลในรูปทรง: ')+(box[2]*box[3]-res.maskedPixels).toLocaleString('en-US')+' | '+tr('Masked outside: ','พิกเซลนอกขอบ: ')+res.maskedPixels.toLocaleString('en-US');$('checks').insertAdjacentHTML('beforeend','<div class="check error">'+esc(tr('Shape mask: vendor approval required; QC may be affected by NoData.','ตัดตามรูปทรง: ต้องยืนยันผู้ให้บริการ; NoData อาจกระทบ QC'))+'</div>')}}}catch(e){$('cropMsg').textContent=e.message}finally{exporting=false;$('cropFile').disabled=false;$('cropProgress').hidden=true;draw()}};
-function fileInfo(){$('fileInfo').textContent=selected.length?selected.length+' '+tr('images selected','ภาพที่เลือก')+' · '+(selected.reduce((s,f)=>s+f.size,0)/1e6).toFixed(1)+' MB':tr('Choose the SR output folder to begin.','เลือกโฟลเดอร์ SR Output เพื่อเริ่มต้น')}
-for(let k of ['files','folder'])$(k).onchange=()=>{selected=Array.from($(k).files).filter(f=>/\.(tiff?|png|jpe?g)$/i.test(f.name)).sort((a,b)=>(a.webkitRelativePath||a.name).localeCompare(b.webkitRelativePath||b.name));fileInfo()};
-$('reset').onclick=()=>{for(let [k,v] of Object.entries({niqe:5.5,brisque:45,piqe:40,cutoff:5000,seed:42,bands:'1,2,3',required:2}))$(k).value=v};
-function config(){let thresholds=['niqe','brisque','piqe'].map(k=>Number($(k).value)),seed=Number($('seed').value),bands=$('bands').value.split(',').map(Number);if(thresholds.some(v=>!Number.isFinite(v)||v<0)||['niqe','brisque','piqe','seed'].some(k=>!$(k).value.trim())||!Number.isInteger(seed)||seed<0||seed>4294967295||![1,3].includes(bands.length)||bands.some(x=>!Number.isInteger(x)||x<1))throw Error('Invalid QC parameters');let cutoff;try{cutoff=parseCutoff($('cutoff').value)}catch{throw Error(tr('Sampling cutoff must be a positive whole number (pixels).','Sampling cutoff ต้องเป็นจำนวนเต็มบวก (พิกเซล)'))}return {thresholds,seed,bands,cutoff,required:Number($('required').value)}}
-let modelLoading=null,modelAbort=null;
-function modelStatus(msg){$('modelStatus').textContent=msg;$('modelLoadMsg').textContent=msg}
-async function ensureModel(){if(validModels(window.QC_MODELS))return window.QC_MODELS;if(modelLoading)return modelLoading;modelAbort=new AbortController();$('loadModels').disabled=true;modelStatus(tr('Downloading public NIQE / BRISQUE models — no imagery sent…','กำลังดาวน์โหลดโมเดล NIQE / BRISQUE สาธารณะ (ไม่มีการส่งภาพ)…'));modelLoading=downloadModels(modelAbort.signal).then(m=>{window.QC_MODELS=m;modelStatus(tr('NIQE / BRISQUE models ready.','โหลดโมเดล NIQE / BRISQUE สำเร็จ'));$('saveModels').disabled=false;return m}).catch(e=>{modelStatus(tr('Model download failed: ','ดาวน์โหลดโมเดลไม่สำเร็จ: ')+e.message);throw e}).finally(()=>{modelLoading=null;modelAbort=null;$('loadModels').disabled=false});return modelLoading}
-$('loadModels').onclick=()=>ensureModel().catch(()=>{});
-$('saveModels').onclick=()=>{if(validModels(window.QC_MODELS))download(new Blob([JSON.stringify(window.QC_MODELS)],{type:'application/json'}),'THEOS_QC_trained_models.json')};
-function done(){if(worker)worker.terminate();worker=null;$('run').disabled=false;$('stop').disabled=true}
-let runSeq=0,reportGenerating=false;
-const reportFiles=new WeakMap();
-$('run').onclick=async()=>{if(!selected.length)return $('status').textContent=tr('No images selected','ยังไม่ได้เลือกภาพ');if(worker||$('run').disabled||reportGenerating)return;let id=++runSeq;try{let settings=config(), batch=selected.slice();if(rows.length&&!confirm(tr('Replace previous results? Export them first if needed.','แทนที่ผลเดิมหรือไม่ ควรส่งออกก่อน')))return;$('run').disabled=true;$('stop').disabled=false;$('status').textContent=tr('Preparing trained models…','กำลังเตรียมโมเดล…');let model;try{model=await ensureModel()}catch(e){if(id===runSeq){$('status').textContent=tr('Model loading failed. Retry or import a trusted JSON from Guide. No QC decision made.','โหลดโมเดลไม่สำเร็จ กรุณาลองใหม่หรือนำเข้า JSON ใน Guide ยังไม่ได้ตัดสิน QC');done()}return}if(id!==runSeq)return;rows=[];current=null;sources={};render();let wu=URL.createObjectURL(new Blob([window.QC_WORKER_SOURCE],{type:'text/javascript'}));worker=new Worker(wu);URL.revokeObjectURL(wu);$('progress').value=0;worker.onmessage=({data:d})=>{if(d.type==='model')sources=d.sources;else if(d.type==='progress')$('status').textContent=(d.i+1)+'/'+d.total+' · '+d.name;else if(d.type==='row'){reportFiles.set(d.row,batch[d.i-1]);rows.push(d.row);$('progress').value=d.i/d.total;if(current===null)current=0;render()}else if(d.type==='done'){$('status').textContent=rows.some(r=>r.status==='ERROR')?tr('Complete with errors — review details','เสร็จสิ้นโดยมีข้อผิดพลาด โปรดดูรายละเอียด'):tr('Complete','เสร็จสิ้น');done()}else if(d.type==='error'){$('status').textContent=d.message;done()}};worker.onerror=e=>{$('status').textContent=e.message||'Worker failed';done()};worker.postMessage({files:batch,settings,model})}catch(e){$('status').textContent=e.message;done()}};
-$('stop').onclick=()=>{runSeq++;modelAbort?.abort();done();$('status').textContent=tr('Stopped; completed rows retained','หยุดแล้ว เก็บเฉพาะผลที่เสร็จ')};
-function stats(){let c=[0,0,0,0],err=0;for(let r of rows)if(r.status==='ERROR')err++;else c[r.passed]++;let avg=[0,1,2].map(i=>{let a=rows.map(r=>r.values[i]).filter(Number.isFinite);return a.length?a.reduce((s,x)=>s+x,0)/a.length:null});return {c,err,pass:rows.filter(r=>r.status==='PASS').length,fail:rows.filter(r=>r.status==='FAIL').length,avg,total:rows.length}}
-const fmt=v=>Number.isFinite(v)?v.toFixed(4):'—';
-function stat(label,value,cls=''){return '<div class="stat '+cls+'">'+esc(label)+'<strong>'+esc(value)+'</strong></div>'}
-function recommendations(r,language=$('lang').value){const rt=(e,h)=>language==='TH'?h:e;let a=[];r.flags.forEach((f,i)=>{if(f===false)a.push(['NIQE','BRISQUE','PIQE'][i]+': '+advice[i][language==='TH'?1:0])});if(r.status==='FAIL')a.push(rt('Compare original/SR visually; document parameter changes and re-evaluate once.','เปรียบเทียบต้นฉบับกับ SR บันทึกการปรับพารามิเตอร์และประเมินซ้ำหนึ่งครั้ง'));if(r.status==='ERROR')a.push(rt('Resolve calculation error before QC decision.','แก้ข้อผิดพลาดก่อนตัดสิน'));return a}
-function render(){$('qc').classList.toggle('noResults',!rows.length);let s=stats(),c=coverageTotals(rows),a=assessedCoverageTotals(rows);$('coverageSummary').textContent=tr('Known valid pixels: ','พิกเซลข้อมูลจริงที่ทราบ: ')+(c.pixelKnown?c.pixels.toLocaleString('en-US'):'—')+' | '+tr('Known valid area sum: ','ผลรวมพื้นที่ข้อมูลจริง: ')+(c.areaKnown?c.areaKm2.toLocaleString('en-US',{maximumFractionDigits:6}):'—')+' km² ('+c.areaKnown+'/'+c.count+' '+tr('images','ภาพ')+') · '+tr('Valid evaluated windows: ','พื้นที่ข้อมูลจริงที่ประเมิน: ')+(a.areaKnown?a.areaKm2.toFixed(6):'—')+' km² ('+a.areaKnown+'/'+c.count+')';$('appliedRule').textContent=rows.length?tr('Applied batch rule: ','เกณฑ์ที่ใช้ในชุดนี้: ')+(rows[0].settings.required??2)+'/3':tr('Choose acceptance rule before running QC.','เลือกเกณฑ์ก่อนเริ่ม QC');$('stats').innerHTML=stat(tr('Images','ภาพทั้งหมด'),s.total)+stat('PASS',s.pass,'pass')+stat('FAIL',s.fail,'fail')+stat('ERROR',s.err,'error');$('dist').innerHTML=[3,2,1,0].map(i=>'<div class="dist">'+i+'/3 · <b>'+s.c[i]+'</b><div class="bar"><i style="width:'+(100*s.c[i]/Math.max(1,s.total))+'%"></i></div></div>').join('');$('avgs').innerHTML=s.avg.map((x,i)=>stat(['NIQE','BRISQUE','PIQE'][i]+' avg',fmt(x))).join('');$('rows').innerHTML=rows.map((r,i)=>'<tr tabindex="0" data-i="'+i+'"><td>'+esc(r.name)+'<small class="row-coverage">'+(Number.isFinite(r.pixels)?r.pixels.toLocaleString('en-US')+' px':'—')+' · '+(Number.isFinite(r.areaKm2)?r.areaKm2.toFixed(6)+' km²':'—')+'</small></td>'+r.values.map((v,j)=>'<td class="'+(r.flags[j]===null?'error':r.flags[j]?'pass':'fail')+'">'+fmt(v)+' '+(r.flags[j]===null?'?':r.flags[j]?'✓':'✕')+'</td>').join('')+'<td>'+r.passed+'/3</td><td class="'+r.status.toLowerCase()+'">'+r.status+'</td><td>'+r.seconds.toFixed(2)+'</td><td>'+r.method+'</td></tr>').join('');$('rows').querySelectorAll('tr').forEach(el=>{el.onclick=()=>{current=+el.dataset.i;detail()};el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();el.click()}}});detail();for(let k of ['csv','json','print'])$(k).disabled=!rows.length||(k==='print'&&reportGenerating)}
-function detail(){let r=rows[current];$('detail').textContent=r?[r.name,r.w+' × '+r.h+' | '+r.method+' | seed='+r.settings.seed+' | thresholds='+r.settings.thresholds.join(', '),...r.errors,...recommendations(r)].join('\n'):tr('Select an image row to review details.','เลือกแถวภาพเพื่อดูรายละเอียด')}
-function csvcell(x){let s=String(x??'');if(/^[=+\-@\t\r]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"'}
-$('csv').onclick=()=>{let header=['File','Width','Height','Valid pixels','Valid area km2','CRS','NIQE','BRISQUE','PIQE','NIQE status','BRISQUE status','PIQE status','Passed','QC','Seconds','Method','Thresholds','Required metrics','Seed','Bands','Samples','Errors'];let data=rows.map(r=>[r.name,r.w,r.h,r.pixels,r.areaKm2,r.crs,...r.values,...r.flags.map(v=>v===null?'ERROR':v?'PASS':'FAIL'),r.passed,r.status,r.seconds,r.method,r.settings.thresholds,r.settings.required??2,r.settings.seed,r.settings.bands,JSON.stringify(r.samples),r.errors.join('; ')]);download(new Blob(['\ufeff'+[header,...data].map(r=>r.map(csvcell).join(',')).join('\r\n')],{type:'text/csv'}),'THEOS_SR_QC.csv')};
-$('json').onclick=()=>download(new Blob([JSON.stringify({version:'5.0.2-browser',sources,created:new Date().toISOString(),rows},null,2)],{type:'application/json'}),'THEOS_SR_QC_audit.json');
-$('reportDate').value=new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
-$('print').onclick=async()=>{if(!rows.length||reportGenerating)return;const opts={title:$('reportTitle').value,date:$('reportDate').value,lang:$('reportLang').value,ref:$('reportRef').value,author:$('reportAuthor').value,reviewer:$('reportReviewer').value,coverage:$('reportCoverage').checked,summary:$('reportSummary').checked,results:$('reportResults').checked,quicklook:$('reportQuicklook').value,time:$('reportTime').checked,method:$('reportMethod').checked,guidance:$('advice').checked,sign:$('reportSign').checked};if(!opts.date){$('reportDate').reportValidity();$('reportMsg').textContent=tr('Please enter a report date.','กรุณาระบุวันที่รายงาน');return}const snapshot=rows.slice();reportGenerating=true;$('print').disabled=true;try{
- let missing=0;const results=[];
- for(let i=0;i<snapshot.length;i++){const row=snapshot[i];let quicklook=null;
-  if(opts.results&&opts.quicklook!=='off'){$('reportMsg').textContent=tr('Preparing quicklooks ','กำลังสร้างภาพตัวอย่าง ')+(i+1)+'/'+snapshot.length;
-   try{const file=reportFiles.get(row);if(!file)throw Error('Original file unavailable');quicklook=await createQuicklook(file,row)}catch(e){missing++}
+// Count original pixels once. Keep only maximal, vertically merged runs, never a full raster mask.
+const MAX_RUNS = 160000;
+async function scanValid(
+  r,
+  box = [0, 0, r.w, r.h],
+  shape = null,
+  collect = false,
+  progress = () => {},
+  windows = [],
+) {
+  const [x, y, w, h] = box;
+  if (
+    ![x, y, w, h].every(Number.isInteger) ||
+    x < 0 ||
+    y < 0 ||
+    w < 1 ||
+    h < 1 ||
+    x + w > r.w ||
+    y + h > r.h ||
+    !Number.isSafeInteger(w * h)
+  )
+    throw Error('Invalid pixel window');
+  if (r.hasInternalMask) throw Error('Internal TIFF mask not supported. Convert to explicit NoData or alpha first.');
+  const c = coverage(r),
+    ok = validRule(r),
+    bands = Array.from({ length: r.n }, (_, i) => i);
+  if (w * r.n > 16 * 1024 * 1024) throw Error('One scanline exceeds the memory limit. Split into columns.');
+  const step = Math.max(1, Math.min(512, Math.floor((8 * 1024 ** 2) / (w * r.n))));
+  let pixels = 0,
+    selectedPixels = 0,
+    evaluated = 0,
+    rects = [],
+    active = new Map(),
+    overflow = false;
+  const circle = shape?.type === 'circle';
+  let lastYield = performance.now();
+  for (let row = 0; row < h; row += step) {
+    const hh = Math.min(step, h - row),
+      a = r.bitmap ? await bitmapValidity(r, x, y + row, w, hh) : await read(r, x, y + row, w, hh, bands);
+    if (a.length !== w * hh * (r.bitmap ? 1 : r.n)) throw Error('Incomplete TIFF window');
+    for (let j = 0; j < hh; j++) {
+      const yy = y + row + j,
+        next = collect && !overflow ? new Map() : null;
+      let start = -1;
+      for (let k = 0; k <= w; k++) {
+        const xx = x + k,
+          i = j * w + k;
+        const inside =
+          k < w &&
+          (!shape ||
+            (circle
+              ? (xx + 0.5 - shape.cx) ** 2 + (yy + 0.5 - shape.cy) ** 2 <= shape.radius ** 2
+              : shapeContains(shape, xx + 0.5, yy + 0.5)));
+        if (inside) selectedPixels++;
+        if (inside && (r.bitmap ? a[i] > 0 : ok(a, i))) {
+          pixels++;
+          if (windows.length && windows.some((s) => xx >= s.x && xx < s.x + s.w && yy >= s.y && yy < s.y + s.h))
+            evaluated++;
+          if (start < 0) start = xx;
+        } else if (start >= 0) {
+          if (collect && !overflow) {
+            let rect = active.get(start);
+            if (!rect || rect[2] !== xx) {
+              rect = [start, yy, xx, yy + 1];
+              rects.push(rect);
+            } else rect[3] = yy + 1;
+            next.set(start, rect);
+            if (rects.length > MAX_RUNS) {
+              overflow = true;
+              rects = [];
+              next.clear();
+            }
+          }
+          start = -1;
+        }
+      }
+      active = next;
+    }
+    progress((row + hh) / h);
+    if (collect && typeof document !== 'undefined' && performance.now() - lastYield > 50) {
+      await new Promise((z) => setTimeout(z, 0));
+      lastYield = performance.now();
+    }
   }
-  results.push({...row,quicklook});
- }
- const html=makeReport(results,opts,recommendations);download(new Blob([html],{type:'text/html'}),'THEOS_SR_QC_report_'+opts.date+'.html');
- $('reportMsg').textContent=tr('Report downloaded. Open the HTML file and select Print / Save as PDF.','ดาวน์โหลดรายงานแล้ว เปิดไฟล์ HTML แล้วเลือกพิมพ์ / บันทึก PDF')+(missing?' · '+missing+' '+tr('quicklook(s) unavailable','ภาพตัวอย่างไม่พร้อม'):'');
- }catch(e){$('reportMsg').textContent=tr('Report generation failed: ','สร้างรายงานไม่สำเร็จ: ')+e.message}finally{reportGenerating=false;$('print').disabled=!rows.length}
-};
-$('modelFile').onchange=async()=>{try{let f=$('modelFile').files[0];if(!f)return;let m=JSON.parse(await f.text()),v=m.brisque,n=m.niqe,fin=a=>Array.isArray(a)&&a.every(Number.isFinite);if(!fin(n?.mu)||n.mu.length!==36||!Array.isArray(n.cov)||n.cov.length!==36||!n.cov.every(a=>fin(a)&&a.length===36)||!fin(v?.coef)||!v.coef.length||!Array.isArray(v.sv)||v.sv.length!==v.coef.length||!v.sv.every(a=>fin(a)&&a.length===36)||!fin(v.lo)||!fin(v.hi)||v.lo.length!==36||v.hi.length!==36||!v.hi.every((x,i)=>x>v.lo[i])||!Number.isFinite(v.rho)||!Number.isFinite(v.gamma)||v.gamma<=0)throw Error('Invalid trained-model schema');window.QC_MODELS=m;$('saveModels').disabled=false;$('modelLoadMsg').textContent=tr('Loaded local model. Its source must be verified before acceptance.','โหลดโมเดลในเครื่องแล้ว โปรดตรวจสอบแหล่งที่มาก่อนใช้ตรวจรับ');lang()}catch(e){$('modelLoadMsg').textContent=e.message}};
-function updateThemeLabel(){let dark=document.documentElement.dataset.theme!=='light';$('themeIcon').innerHTML='<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.75">'+(dark?'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>':'<path d="M21 14a9 9 0 1 1-11-11a8 8 0 0 0 11 11Z"/>')+'</svg>';$('themeLabel').textContent=dark?tr('Light','สว่าง'):tr('Dark','มืด');$('themeToggle').setAttribute('aria-label',dark?tr('Switch to light theme','เปลี่ยนเป็นโหมดสว่าง'):tr('Switch to dark theme','เปลี่ยนเป็นโหมดมืด'))}
-try{let stored=localStorage.getItem('theos-theme');if(stored==='light'||stored==='dark')document.documentElement.dataset.theme=stored}catch{}
-$('themeToggle').onclick=()=>{let theme=document.documentElement.dataset.theme==='light'?'dark':'light';document.documentElement.dataset.theme=theme;try{localStorage.setItem('theos-theme',theme)}catch{}updateThemeLabel()};
-initComparison();initParameterHints();lang();
-function refreshQCChoice(){
- $('activeChoice').textContent=tr('Acceptance ','เกณฑ์ผ่าน ')+$('required').value+'/3  ·  NIQE ≤ '+$('niqe').value+'   /   BRISQUE ≤ '+$('brisque').value+'   /   PIQE ≤ '+$('piqe').value
+  return {
+    pixels,
+    gridPixels: w * h,
+    selectedPixels,
+    outsidePixels: w * h - selectedPixels,
+    noDataPixels: selectedPixels - pixels,
+    areaKm2: c.pixelAreaM2 == null ? null : (pixels * c.pixelAreaM2) / 1e6,
+    pixelAreaM2: c.pixelAreaM2,
+    crs: c.crs,
+    noDataRule: validityPolicy(r).rule,
+    evaluatedValidPixels: windows.length ? evaluated : null,
+    rects,
+    overflow,
+  };
 }
-for(let key of ['lang','required','niqe','brisque','piqe'])$(key).addEventListener('input',refreshQCChoice)
-$('reset').addEventListener('click',refreshQCChoice);refreshQCChoice();
+async function bitmapValidity(r, x, y, w, h) {
+  const c = new OffscreenCanvas(w, h),
+    ctx = c.getContext('2d');
+  ctx.drawImage(r.bitmap, x, y, w, h, 0, 0, w, h);
+  let a = ctx.getImageData(0, 0, w, h).data,
+    o = new Uint8Array(w * h);
+  for (let i = 0; i < o.length; i++) o[i] = a[i * 4 + 3];
+  return o;
+}
+function pixelToLonLat(r, x, y) {
+  let f = r.fd || {},
+    g = r.geo || {},
+    code = g.ProjectedCSTypeGeoKey || g.GeographicTypeGeoKey;
+  if (!supportedAOICRS(code)) throw Error('Unsupported / missing CRS: WGS84, UTM WGS84 or Web Mercator required');
+  let shift = g.GTRasterTypeGeoKey === 2 ? 0.5 : 0;
+  x -= shift;
+  y -= shift;
+  let t = f.ModelTransformation,
+    s = f.ModelPixelScale,
+    p = f.ModelTiepoint,
+    xy;
+  if (t?.length >= 16) xy = [t[0] * x + t[1] * y + t[3], t[4] * x + t[5] * y + t[7]];
+  else if (s?.length >= 2 && p?.length >= 6) xy = [p[3] + (x - p[0]) * s[0], p[4] - (y - p[1]) * s[1]];
+  else throw Error('Missing affine georeferencing');
+  return projectAOIPoint(xy, code, 4326);
+}
 
-new ResizeObserver(()=>{let c=canvas(),b=c.getBoundingClientRect();if(!b.width||!b.height)return;const d=Math.min(2,window.devicePixelRatio||1,Math.sqrt(4e6/(b.width*b.height))),w=Math.round(b.width*d),h=Math.round(b.height*d);if(w===c.width&&h===c.height)return;c.width=w;c.height=h;draw();if(r&&baseCanvas)scheduleDetail()}).observe(canvas());$('saveModels').disabled=!validModels(window.QC_MODELS);
+// Cancel common edges in the integer source grid before projection. This retains holes,
+// disconnected areas and diagonal contacts without lengthy repeated GeoJSON properties.
+function signedTwice(ring) {
+  const [x, y] = ring[0];
+  let v = 0;
+  for (let i = 1; i < ring.length; i++) {
+    const [a, b] = ring[i - 1],
+      [c, d] = ring[i];
+    v += (a - x) * (d - y) - (b - y) * (c - x);
+  }
+  return v;
+}
+function maskPolygons(rects, pixels) {
+  const adj = new Map();
+  let unit = 1;
+  for (const rect of rects) unit = Math.max(unit, rect[2] + 1);
+  const xy = (id) => [id % unit, Math.floor(id / unit)];
+  const connect = (a, b) => {
+    if (!adj.has(a)) adj.set(a, []);
+    adj.get(a).push(b);
+  };
+  for (let dim = 0; dim < 2; dim++) {
+    const lines = new Map();
+    function event(c, start, end, dir) {
+      if (!lines.has(c)) lines.set(c, []);
+      lines.get(c).push([start, dir], [end, -dir]);
+    }
+    for (const [x, y, X, Y] of rects) {
+      if (dim) {
+        event(x, y, Y, -1);
+        event(X, y, Y, 1);
+      } else {
+        event(y, x, X, 1);
+        event(Y, x, X, -1);
+      }
+    }
+    for (const [c, items] of lines) {
+      items.sort((u, v) => u[0] - v[0]);
+      let dir = 0,
+        prev = 0;
+      for (const [pos, change] of items) {
+        if (dir && pos !== prev) {
+          const a = dim ? prev * unit + c : c * unit + prev,
+            b = dim ? pos * unit + c : c * unit + pos;
+          if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || Math.abs(dir) !== 1)
+            throw Error('Invalid pixel boundary');
+          dir > 0 ? connect(a, b) : connect(b, a);
+        }
+        dir += change;
+        prev = pos;
+      }
+    }
+  }
+  const outer = [],
+    holes = [];
+  let sum = 0;
+  function emit(ids) {
+    const pts = ids.map(xy),
+      ring = pts.filter(([x, y], i) => {
+        const a = pts[(i + pts.length - 1) % pts.length],
+          b = pts[(i + 1) % pts.length];
+        return !((a[0] === x && b[0] === x) || (a[1] === y && b[1] === y));
+      });
+    ring.push(ring[0]);
+    const area = signedTwice(ring);
+    if (!area) throw Error('Invalid empty boundary');
+    sum += area;
+    if (area > 0) {
+      const box = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const [x, y] of ring) {
+        box[0] = Math.min(x, box[0]);
+        box[1] = Math.min(y, box[1]);
+        box[2] = Math.max(x, box[2]);
+        box[3] = Math.max(y, box[3]);
+      }
+      outer.push({ poly: [ring], area, box });
+    } else holes.push(ring);
+  }
+  // At a corner shared only at one point, turn right to keep 4-connected components separate.
+  // Split repeated vertices on the same walk to keep each linear ring simple.
+  for (const first of adj.keys()) {
+    while (adj.has(first)) {
+      let id = first,
+        previous = null;
+      const seen = new Map(),
+        path = [];
+      while (true) {
+        if (seen.has(id)) {
+          const loop = path.splice(seen.get(id));
+          emit(loop);
+          for (const p of loop) seen.delete(p);
+          if (!path.length) break;
+        }
+        const out = adj.get(id);
+        if (!out?.length) throw Error('Open pixel boundary');
+        seen.set(id, path.length);
+        path.push(id);
+        let n = 0;
+        if (out.length > 1 && previous !== null) {
+          const [x, y] = xy(id),
+            [a, b] = xy(previous),
+            [c, d] = xy(out[0]);
+          if ((x - a) * (d - y) - (y - b) * (c - x) < 0) n = 1;
+        }
+        previous = id;
+        id = out.splice(n, 1)[0];
+        if (!out.length) adj.delete(previous);
+      }
+    }
+  }
+  if (sum !== pixels * 2 || !outer.length)
+    throw Error('Pixel area check failed. No approximate footprint was exported.');
+  outer.sort((a, b) => a.area - b.area);
+  let work = 0;
+  for (const hole of holes) {
+    const [[x, y], [X, Y]] = hole;
+    const u = (x + X) / 2 + Math.sign(Y - y) * 0.25,
+      v = (y + Y) / 2 - Math.sign(X - x) * 0.25;
+    let assigned = false;
+    for (const { box, poly } of outer) {
+      if (++work > 50000000) throw Error('Complex mask. Split into smaller areas.');
+      if (u < box[0] || u > box[2] || v < box[1] || v > box[3]) continue;
+      const ring = poly[0];
+      let inside = false;
+      work += ring.length;
+      for (let i = 1; i < ring.length; i++) {
+        if (ring[i - 1][1] > v !== ring[i][1] > v && u < ring[i][0]) inside = !inside;
+      }
+      if (inside) {
+        poly.push(hole);
+        assigned = true;
+        break;
+      }
+    }
+    if (!assigned) throw Error('Unmatched interior NoData boundary');
+  }
+  return outer.map((o) => o.poly);
+}
+function makeFootprint(r, scan, props = {}) {
+  if (scan.overflow)
+    throw Error('Complex footprint (>160,000 pixel runs). Split into smaller areas. Pixel counts remain exact.');
+  if (!scan.rects.length) throw Error('No valid pixels. Check NoData or choose another area.');
+  const grid = maskPolygons(scan.rects, scan.pixels);
+  let vertices = 0,
+    minLon = Infinity,
+    maxLon = -Infinity;
+  const polygons = grid.map((poly) =>
+    poly.map((ring, j) => {
+      const ll = [];
+      for (let i = 1; i < ring.length; i++) {
+        const [x, y] = ring[i - 1],
+          [X, Y] = ring[i];
+        const parts = Math.ceil(Math.max(Math.abs(X - x), Math.abs(Y - y)) / 256);
+        for (let k = 0; k < parts; k++) {
+          if (++vertices > 600000) throw Error('Footprint has over 600,000 vertices. Split into smaller areas.');
+          const p = pixelToLonLat(r, x + ((X - x) * k) / parts, y + ((Y - y) * k) / parts);
+          if (!p.every(Number.isFinite) || Math.abs(p[0]) > 180 || Math.abs(p[1]) > 90)
+            throw Error('Invalid longitude or latitude. Check CRS.');
+          minLon = Math.min(minLon, p[0]);
+          maxLon = Math.max(maxLon, p[0]);
+          ll.push(p.map((t) => +t.toFixed(11)));
+        }
+      }
+      ll.push(ll[0]);
+      const area = signedTwice(ll);
+      if (!area) throw Error('Degenerate projection. Check georeferencing.');
+      if (area > 0 !== (j === 0)) ll.reverse();
+      return ll;
+    }),
+  );
+  if (maxLon - minLon > 180) throw Error('Split the area at the antimeridian first.');
+  const geometry =
+    polygons.length === 1
+      ? { type: 'Polygon', coordinates: polygons[0] }
+      : { type: 'MultiPolygon', coordinates: polygons };
+  const properties = {
+    ...props,
+    gridPixels: scan.gridPixels,
+    selectedPixels: scan.selectedPixels,
+    noDataPixels: scan.noDataPixels,
+    outsidePixels: scan.outsidePixels,
+    noDataRule: scan.noDataRule,
+    validPixels: scan.pixels,
+    validAreaKm2: scan.areaKm2,
+    pixelAreaM2: scan.pixelAreaM2,
+    sourceEPSG: scan.crs,
+    footprintMethod: 'valid-pixel-edges',
+    pixelCountVerified: true,
+  };
+  return { type: 'FeatureCollection', features: [{ type: 'Feature', properties, geometry }] };
+}
 
-const stage=document.querySelector('.canvasbox');
-$('openFromStage').onclick=()=>$('cropFile').click();
-stage.ondragover=e=>{e.preventDefault();stage.classList.add('dropping')};
-stage.ondragleave=()=>stage.classList.remove('dropping');
-stage.ondrop=e=>{e.preventDefault();stage.classList.remove('dropping');if(!e.dataTransfer.files.length||$('cropFile').disabled)return;$('cropFile').files=e.dataTransfer.files;$('cropFile').dispatchEvent(new Event('change'))};
+
+
+
+
+
+
+
+
+
+
+
+const $ = (id) => document.getElementById(id),
+  tr = (e, h) => ($('lang').value === 'TH' ? h : e),
+  esc = (x) =>
+    String(x).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+let r = null,
+  preview = null,
+  selected = [],
+  rows = [],
+  worker = null,
+  sources = {},
+  current = null,
+  drag = null;
+const advice = [
+  [
+    'Inspect unnatural textures, ringing, source scene type and SR settings.',
+    'ตรวจพื้นผิวเทียม ขอบภาพ ประเภทพื้นที่ และพารามิเตอร์ SR',
+  ],
+  ['Inspect blur, noise, oversmoothing and sharpening.', 'ตรวจความเบลอ สัญญาณรบกวน ภาพเรียบและคมเกินไป'],
+  ['Inspect local blocks, seams, ringing and noise.', 'ตรวจบล็อก รอยต่อ ขอบภาพ และสัญญาณรบกวน'],
+];
+function lang() {
+  $('manualLink').href = './manual.html#' + $('lang').value.toLowerCase();
+  shapeControls();
+  $('modelStatus').textContent = validModels(window.QC_MODELS)
+    ? tr('Trained NIQE and BRISQUE models loaded.', 'โหลดโมเดล NIQE และ BRISQUE แล้ว')
+    : tr(
+        'NIQE / BRISQUE not loaded. Run QC will download trained parameters automatically.',
+        'ยังไม่มีโมเดล NIQE / BRISQUE เมื่อเริ่ม QC จะดาวน์โหลดพารามิเตอร์จริงอัตโนมัติ',
+      );
+  document.documentElement.lang = $('lang').value.toLowerCase();
+  document.querySelectorAll('[data-en]').forEach((e) => (e.textContent = e.dataset[$('lang').value.toLowerCase()]));
+  render();
+  fileInfo();
+  draw();
+  updateThemeLabel();
+}
+// Always start in English. Language changes are scoped to the current page.
+$('lang').value = 'EN';
+$('lang').onchange = lang;
+document.querySelectorAll('.tab').forEach(
+  (b) =>
+    (b.onclick = () => {
+      document.querySelectorAll('.tab').forEach((x) => {
+        x.classList.toggle('active', x === b);
+        x.setAttribute('aria-selected', String(x === b));
+      });
+      document.querySelectorAll('.panel').forEach((x) => (x.hidden = x.id !== b.dataset.tab));
+      document.body.dataset.page = b.dataset.tab;
+      window.scrollTo(0, 0);
+    }),
+);
+function download(blob, name) {
+  let url = URL.createObjectURL(blob),
+    a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+function coords() {
+  return ['x', 'y', 'cw', 'ch'].map((k) => Number($(k).value));
+}
+function setcoords(v) {
+  ['x', 'y', 'cw', 'ch'].forEach((k, i) => ($(k).value = v[i]));
+  draw();
+}
+let shape = null,
+  points = [],
+  polygonDone = false;
+let lastValid = null;
+function recordInventory(src, box, mask, pixels) {
+  lastValid = { src, box: box.join(','), mask: JSON.stringify(mask), pixels };
+}
+let baseRaw = null,
+  baseCanvas = null,
+  baseW = 0,
+  baseH = 0,
+  baseBands = [],
+  ranges = [],
+  nodata = null,
+  view = { zoom: 1, cx: 0, cy: 0 },
+  mode = 'crop',
+  highTile = null,
+  timer = null,
+  serial = 0,
+  exporting = false;
+const canvas = () => $('preview'),
+  transform = () => viewTransform(canvas().width, canvas().height, r.w, r.h, view.zoom, view.cx, view.cy);
+function displayImage(a, w, h) {
+  let c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  c.getContext('2d').putImageData(
+    new ImageData(renderPreview(a, baseBands.length, ranges, +$('gamma').value, +$('brightness').value, nodata), w, h),
+    0,
+    0,
+  );
+  return c;
+}
+function updateStretch(recalc = true) {
+  if (!r || !baseRaw) return;
+  if (recalc) ranges = previewRanges(baseRaw, baseBands.length, nodata, +$('stretch').value);
+  baseCanvas = displayImage(baseRaw, baseW, baseH);
+  if (highTile) highTile.canvas = displayImage(highTile.raw, highTile.pw, highTile.ph);
+  $('gammaVal').value = (+$('gamma').value).toFixed(2);
+  $('brightnessVal').value = $('brightness').value;
+  draw();
+}
+function draw() {
+  if (!r || !baseCanvas) return;
+  let c = canvas(),
+    ctx = c.getContext('2d'),
+    t = transform();
+  ctx.fillStyle = '#122c3c';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.imageSmoothingEnabled = t.s < 1;
+  ctx.drawImage(baseCanvas, t.tx, t.ty, r.w * t.s, r.h * t.s);
+  if (highTile) {
+    let { x, y, w, h, canvas } = highTile;
+    ctx.drawImage(canvas, t.tx + x * t.s, t.ty + y * t.s, w * t.s, h * t.s);
+  }
+  let [x, y, w, h] = coords(),
+    kind = $('cropShape').value;
+  ctx.strokeStyle = '#00e9ff';
+  ctx.lineWidth = 2.5;
+  ctx.fillStyle = '#00e9ff22';
+  if (kind === 'rect') ctx.strokeRect(t.tx + x * t.s, t.ty + y * t.s, w * t.s, h * t.s);
+  else if (kind === 'circle' && shape) {
+    ctx.beginPath();
+    ctx.arc(t.tx + shape.cx * t.s, t.ty + shape.cy * t.s, shape.radius * t.s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  } else if (kind === 'aoi' && shape) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(t.tx, t.ty, r.w * t.s, r.h * t.s);
+    ctx.clip();
+    for (const poly of shape.polygons) {
+      ctx.beginPath();
+      for (const ring of poly) {
+        ring.forEach(([px, py], i) =>
+          i ? ctx.lineTo(t.tx + px * t.s, t.ty + py * t.s) : ctx.moveTo(t.tx + px * t.s, t.ty + py * t.s),
+        );
+        ctx.closePath();
+      }
+      ctx.fill('evenodd');
+      ctx.stroke();
+    }
+    ctx.restore();
+  } else if (kind === 'polygon' && points.length) {
+    ctx.beginPath();
+    points.forEach(([px, py], i) =>
+      i ? ctx.lineTo(t.tx + px * t.s, t.ty + py * t.s) : ctx.moveTo(t.tx + px * t.s, t.ty + py * t.s),
+    );
+    if (polygonDone) {
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.stroke();
+    ctx.fillStyle = '#00e9ff';
+    points.forEach(([px, py]) => {
+      ctx.beginPath();
+      ctx.arc(t.tx + px * t.s, t.ty + py * t.s, 4, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+  let g = geoInfo(r),
+    valid =
+      [x, y, w, h].every(Number.isInteger) &&
+      x >= 0 &&
+      y >= 0 &&
+      w > 0 &&
+      h > 0 &&
+      x + w <= r.w &&
+      y + h <= r.h &&
+      (kind === 'rect' || (shape && (kind !== 'polygon' || polygonDone)));
+  let area = kind === 'rect' ? w * h : shape ? shapeArea(shape) : 0;
+  $('area').textContent =
+    valid && kind === 'aoi'
+      ? tr('Bounding grid: ', 'กริดครอบ: ') +
+        (w * h).toLocaleString('en-US') +
+        ' px' +
+        (g.projected && g.area ? ' · ' + ((w * h * g.area) / 1e6).toFixed(6) + ' km²' : '') +
+        ' | ' +
+        tr('Exact shape pixels shown after mask export.', 'จำนวนพิกเซลในขอบเขตจะแสดงหลังส่งออก Mask')
+      : valid
+        ? tr('Grid before NoData: ', 'กริดก่อนหัก NoData ') +
+          (kind === 'rect' ? '' : '≈ ') +
+          Math.round(area).toLocaleString('en-US') +
+          ' px' +
+          (g.projected && g.area ? ' · ' + ((area * g.area) / 1e6).toFixed(6) + ' km²' : '') +
+          (kind !== 'rect' ? tr(' | Bounding grid: ', ' | กริดครอบ: ') + (w * h).toLocaleString('en-US') + ' px' : '') +
+          (kind === 'circle'
+            ? ' | R = ' + shape.radius.toFixed(1) + ' px'
+            : kind === 'polygon'
+              ? ' | ' + points.length + ' ' + tr('vertices', 'จุดยอด')
+              : '')
+        : tr('Draw a valid crop region.', 'วาดพื้นที่ตัดให้สมบูรณ์');
+  if (
+    valid &&
+    lastValid?.src === r &&
+    lastValid.box === [x, y, w, h].join(',') &&
+    lastValid.mask === JSON.stringify(kind !== 'rect' && $('maskMode').value === 'mask' ? shape : null)
+  ) {
+    const n = lastValid.pixels;
+    $('area').textContent =
+      tr('Valid pixels: ', 'พิกเซลที่มีข้อมูล ') +
+      n.toLocaleString('en-US') +
+      ' px' +
+      (g.projected && g.area ? ' · ' + ((n * g.area) / 1e6).toFixed(6) + ' km²' : '');
+  }
+  $('exportCrop').disabled = exporting || !valid;
+  $('cropGeo').disabled = $('cropMap').disabled = exporting || !valid || !r.im;
+  $('zoomLevel').textContent = Math.round(view.zoom * 100) + '%';
+  $('finishPolygon').disabled = polygonDone || !validPolygon(points);
+  $('undoPoint').disabled = !points.length;
+  shapeControls();
+}
+function shapeControls() {
+  let kind = $('cropShape').value,
+    masked = kind !== 'rect' && $('maskMode').value === 'mask';
+  $('polygonTools').hidden = kind !== 'polygon';
+  $('aoiTools').hidden = kind !== 'aoi';
+  $('shapeExport').hidden = kind === 'rect';
+  $('nodataWrap').hidden = !masked || !r?.im;
+  ['x', 'y', 'cw', 'ch'].forEach((k) => ($(k).readOnly = kind !== 'rect'));
+  $('shapeHint').textContent =
+    kind === 'aoi'
+      ? tr(
+          'Load polygon boundary files in the source CRS. Verify overlay before export.',
+          'โหลดไฟล์ขอบเขต Polygon พร้อม CRS ต้นทาง ตรวจแนวซ้อนก่อนส่งออก',
+        )
+      : kind === 'circle'
+        ? tr('Drag from centre to radius (in source pixels).', 'ลากจากจุดศูนย์กลางเพื่อกำหนดรัศมี (พิกเซลต้นฉบับ)')
+        : kind === 'polygon'
+          ? tr(
+              'Click vertices, then Finish polygon. Undo removes the last vertex; Reset clears the shape.',
+              'คลิกจุดยอด แล้วกดปิดรูปหลายเหลี่ยม ย้อนจุดเพื่อลบจุดล่าสุด คืนกรอบเพื่อล้างรูป',
+            )
+          : tr('Drag a rectangle or enter exact pixel bounds.', 'ลากกรอบสี่เหลี่ยมหรือกรอกพิกัดพิกเซล');
+}
+function resetShape() {
+  $('aoiStatus').textContent = '';
+  drag = null;
+  shape = null;
+  points = [];
+  polygonDone = false;
+  if (r) setcoords($('cropShape').value === 'rect' ? [0, 0, r.w, r.h] : [0, 0, 0, 0]);
+  shapeControls();
+}
+$('cropShape').onchange = () => {
+  setMode('crop');
+  resetShape();
+};
+$('maskMode').onchange = () => {
+  shapeControls();
+  draw();
+};
+$('finishPolygon').onclick = () => {
+  if (!validPolygon(points)) return;
+  polygonDone = true;
+  shape = { type: 'polygon', points: points.map((p) => p.slice()) };
+  setcoords(shapeBounds(shape));
+};
+$('undoPoint').onclick = () => {
+  points.pop();
+  polygonDone = false;
+  shape = null;
+  setcoords([0, 0, 0, 0]);
+};
+$('importAOI').onclick = async () => {
+  let source = r,
+    status = $('aoiStatus');
+  if (!source?.im || !baseCanvas) {
+    status.textContent = tr('Open a georeferenced GeoTIFF first.', 'เปิด GeoTIFF ที่มีพิกัดก่อน');
+    return;
+  }
+  let files = Array.from($('aoiFiles').files),
+    main = files.filter((f) => /\.(geojson|json|kml|shp)$/i.test(f.name));
+  if (main.length !== 1) {
+    status.textContent = tr(
+      'Select exactly one GeoJSON, KML or SHP file.',
+      'เลือกไฟล์ GeoJSON, KML หรือ SHP เพียงหนึ่งไฟล์',
+    );
+    return;
+  }
+  let f = main[0];
+  if (f.size > 30 * 1024 * 1024) {
+    status.textContent = tr(
+      'Boundary file exceeds 30 MiB; simplify it first.',
+      'ไฟล์ขอบเขตเกิน 30 MiB กรุณาลดความซับซ้อนก่อน',
+    );
+    return;
+  }
+  $('importAOI').disabled = true;
+  status.textContent = tr('Reading boundary…', 'กำลังอ่านขอบเขต…');
+  try {
+    let data;
+    if (/\.shp$/i.test(f.name)) {
+      let prj = files.find((x) => x.name.toLowerCase() === f.name.replace(/\.shp$/i, '.prj').toLowerCase()),
+        manual = $('aoiEPSG').value.trim(),
+        epsg = manual ? Number(manual) : prj ? parsePrj(await prj.text()) : null;
+      if (!supportedAOICRS(epsg)) throw Error('SHP requires a supported .prj or verified source EPSG');
+      if (manual && prj && parsePrj(await prj.text()) !== epsg) throw Error('Manual EPSG conflicts with .prj');
+      data = { polygons: parseShapefile(await f.arrayBuffer()), epsg };
+    } else data = /\.kml$/i.test(f.name) ? parseKML(await f.text()) : parseGeoJSON(await f.text());
+    let next = aoiToRaster(data.polygons, data.epsg, source);
+    if (!aoiHasPixels(next)) throw Error('No AOI pixel centres overlap the image');
+    if (r !== source || $('cropShape').value !== 'aoi') return;
+    shape = next;
+    setcoords(shapeBounds(shape));
+    setMode('pan');
+    status.textContent =
+      f.name + ' · EPSG:' + data.epsg + ' · ' + data.polygons.length + ' ' + tr('polygon(s) loaded', 'รูปหลายเหลี่ยม');
+  } catch (e) {
+    if (r === source && $('cropShape').value === 'aoi') {
+      shape = null;
+      setcoords([0, 0, 0, 0]);
+      status.textContent = tr('Boundary not loaded: ', 'นำเข้าขอบเขตไม่สำเร็จ: ') + e.message;
+    }
+  } finally {
+    $('importAOI').disabled = false;
+  }
+};
+function canvasPoint(e) {
+  let c = canvas(),
+    b = c.getBoundingClientRect();
+  return [((e.clientX - b.left) / b.width) * c.width, ((e.clientY - b.top) / b.height) * c.height];
+}
+function scheduleDetail() {
+  clearTimeout(timer);
+  let id = ++serial;
+  if (view.zoom <= 1) {
+    highTile = null;
+    draw();
+    return;
+  }
+  timer = setTimeout(async () => {
+    try {
+      let src = r,
+        t = transform(),
+        c = canvas(),
+        q = visibleDetail(c.width, c.height, src.w, src.h, t);
+      if (!q) return;
+      let { x, y, w, h, pw, ph } = q;
+      let raw = await read(src, x, y, w, h, baseBands, pw, ph);
+      if (id !== serial || r !== src) return;
+      highTile = { x, y, w, h, pw, ph, raw, canvas: displayImage(raw, pw, ph) };
+      draw();
+    } catch (e) {
+      /* Base preview still available. */
+    }
+  }, 180);
+}
+function fit() {
+  if (!r) return;
+  view = { zoom: 1, cx: r.w / 2, cy: r.h / 2 };
+  highTile = null;
+  serial++;
+  draw();
+}
+function zoom(mult, px = canvas().width / 2, py = canvas().height / 2) {
+  if (!r || !baseCanvas) return;
+  let next = Math.max(1, Math.min(24, view.zoom * mult));
+  if (next === 1) return fit();
+  view = zoomAround(view, next, px, py, canvas().width, canvas().height, r.w, r.h);
+  draw();
+  scheduleDetail();
+}
+function setMode(m) {
+  mode = m;
+  canvas().style.cursor = m === 'pan' ? 'grab' : 'crosshair';
+  $('cropMode').className = m === 'crop' ? 'primary' : 'secondary';
+  $('panMode').className = m === 'pan' ? 'primary' : 'secondary';
+}
+$('zoomIn').onclick = () => zoom(1.35);
+$('zoomOut').onclick = () => zoom(1 / 1.35);
+$('fitView').onclick = fit;
+$('cropMode').onclick = () => setMode('crop');
+$('panMode').onclick = () => setMode('pan');
+canvas().addEventListener(
+  'wheel',
+  (e) => {
+    if (!r) return;
+    e.preventDefault();
+    let [x, y] = canvasPoint(e);
+    zoom(Math.exp(-e.deltaY * 0.0015), x, y);
+  },
+  { passive: false },
+);
+canvas().onpointerdown = (e) => {
+  if (!r || !baseCanvas || ![0, 1, 2].includes(e.button)) return;
+  let [x, y] = canvasPoint(e),
+    pan = mode === 'pan' || $('cropShape').value === 'aoi' || e.button !== 0 || e.shiftKey;
+  if (!pan && $('cropShape').value === 'polygon') {
+    if (!polygonDone && points.length < 500) {
+      let p = imagePoint(x, y, transform(), r.w, r.h).map(Math.round);
+      if (!points.some((q) => q[0] === p[0] && q[1] === p[1])) points.push(p);
+      draw();
+    }
+    return;
+  }
+  drag = pan
+    ? { pan: true, x, y, cx: view.cx, cy: view.cy, s: transform().s }
+    : { pan: false, start: imagePoint(x, y, transform(), r.w, r.h) };
+  e.currentTarget.setPointerCapture(e.pointerId);
+};
+canvas().onpointermove = (e) => {
+  if (!drag || !r) return;
+  let [x, y] = canvasPoint(e);
+  if (drag.pan) {
+    view.cx = Math.max(0, Math.min(r.w, drag.cx - (x - drag.x) / drag.s));
+    view.cy = Math.max(0, Math.min(r.h, drag.cy - (y - drag.y) / drag.s));
+    draw();
+    scheduleDetail();
+  } else {
+    let p = imagePoint(x, y, transform(), r.w, r.h),
+      a = drag.start;
+    if ($('cropShape').value === 'circle') {
+      let cx = a[0],
+        cy = a[1],
+        radius = Math.min(Math.hypot(p[0] - cx, p[1] - cy), cx, cy, r.w - cx, r.h - cy);
+      shape = radius > 0 ? { type: 'circle', cx, cy, radius } : null;
+      setcoords(shape ? shapeBounds(shape) : [0, 0, 0, 0]);
+      return;
+    }
+    let xx = Math.round(Math.min(p[0], a[0])),
+      yy = Math.round(Math.min(p[1], a[1])),
+      xe = Math.round(Math.max(p[0], a[0])),
+      ye = Math.round(Math.max(p[1], a[1]));
+    setcoords([xx, yy, xe - xx, ye - yy]);
+  }
+};
+canvas().onpointerup = () => (drag = null);
+canvas().onpointercancel = () => (drag = null);
+canvas().oncontextmenu = (e) => e.preventDefault();
+['x', 'y', 'cw', 'ch'].forEach((k) => ($(k).oninput = draw));
+$('resetCrop').onclick = resetShape;
+$('stretch').onchange = () => updateStretch(true);
+$('gamma').oninput = $('brightness').oninput = () => updateStretch(false);
+$('resetDisplay').onclick = () => {
+  $('stretch').value = '2';
+  $('gamma').value = '1.25';
+  $('brightness').value = '0';
+  updateStretch(true);
+};
+async function checks(fileRaster) {
+  if (!fileRaster.im) {
+    $('checks').textContent = tr(
+      'PNG / JPEG is not a georeferenced NaraSpace input. Preview and QC only; crop exports PNG.',
+      'PNG / JPEG ไม่ใช่ข้อมูล GeoTIFF สำหรับ NaraSpace เปิดดู ตรวจ QC และตัดออกเป็น PNG ได้',
+    );
+    return;
+  }
+  let c = await preflight(fileRaster);
+  $('checks').innerHTML =
+    c
+      .map(([k, v]) => '<div class="check ' + (v ? 'pass' : 'fail') + '">' + (v ? '✓' : '✕') + ' ' + esc(k) + '</div>')
+      .join('') +
+    '<div class="check error">⚠ TIFF header range · REVIEW</div>' +
+    (fileRaster.im.bigTIFF
+      ? '<div class="check error">⚠ BigTIFF · ' + tr('Check service support', 'ตรวจสอบกับผู้ให้บริการ') + '</div>'
+      : '');
+}
+$('cropNoDataRule').onchange = () => {
+  if (!r) return;
+  lastValid = null;
+  r.noDataMode = $('cropNoDataRule').value;
+  $('cropMsg').textContent = tr(
+    'NoData rule changed. Generate the footprint again.',
+    'เปลี่ยนเกณฑ์ NoData แล้ว กรุณาสร้างขอบเขตอีกครั้ง',
+  );
+  draw();
+};
+let openSeq = 0;
+$('cropFile').onchange = async () => {
+  let f = $('cropFile').files[0];
+  if (!f) return;
+  let seq = ++openSeq;
+  lastValid = null;
+  try {
+    $('cropMsg').textContent = 'Loading…';
+    $('exportCrop').disabled = $('cropGeo').disabled = $('cropMap').disabled = true;
+    serial++;
+    highTile = null;
+    baseCanvas = null;
+    baseRaw = null;
+    let src = await openRaster(f);
+    if (seq !== openSeq) {
+      src.bitmap?.close();
+      return;
+    }
+    if (r?.bitmap) r.bitmap.close();
+    r = src;
+    r.noDataMode = $('cropNoDataRule').value;
+    let p = Math.min(1, 1600 / Math.max(r.w, r.h));
+    baseW = Math.max(1, Math.round(r.w * p));
+    baseH = Math.max(1, Math.round(r.h * p));
+    baseBands = r.n >= 3 ? [0, 1, 2] : [0];
+    nodata = r.im?.getGDALNoData() ?? null;
+    let raw = await previewRaster(r, baseBands, baseW, baseH);
+    if (seq !== openSeq) return;
+    baseRaw = raw;
+    view = { zoom: 1, cx: r.w / 2, cy: r.h / 2 };
+    $('empty').hidden = true;
+    let bits = geoInfo(r).bits[0] || 8;
+    $('srcInfo').textContent = f.name + ' · ' + r.w + ' × ' + r.h + ' · ' + r.n + ' bands · ' + bits + '-bit';
+    $('outputDepth').value = 'native';
+    $('outputDepth').disabled = !r.im || ![8, 16].includes(bits);
+    $('depthWrap').hidden = !r.im;
+    $('maskNoData').value = Number.isInteger(nodata) ? nodata : 0;
+    resetShape();
+    updateStretch(true);
+    await checks(r);
+    $('cropMsg').textContent = '';
+  } catch (e) {
+    if (seq !== openSeq) return;
+    r = null;
+    baseCanvas = null;
+    baseRaw = null;
+    canvas().getContext('2d').clearRect(0, 0, canvas().width, canvas().height);
+    $('empty').hidden = false;
+    $('exportCrop').disabled = true;
+    $('cropMsg').textContent = e.message;
+  }
+};
+$('exportCrop').onclick = async () => {
+  if (!r || exporting) return;
+  let source = r,
+    writer = null;
+  const controller = managedCropTask();
+  $('cropNoDataRule').disabled = true;
+  $('cropProgress').value = 0;
+  try {
+    exporting = true;
+    $('exportCrop').disabled = $('cropGeo').disabled = $('cropMap').disabled = true;
+    $('cropFile').disabled = true;
+    $('cropProgress').hidden = false;
+    let box = coords(),
+      kind = $('cropShape').value,
+      masked = kind !== 'rect' && $('maskMode').value === 'mask',
+      activeShape = masked ? shape : null,
+      stem = source.file.name.replace(/\.[^.]+$/, '');
+    if (!source.im) {
+      let blob = await cropBitmap(source, ...box, activeShape);
+      download(blob, stem + '_' + kind + (masked ? '_mask' : '_crop') + '.png');
+      $('cropMsg').textContent = tr('Saved PNG crop (no georeferencing).', 'บันทึก PNG แล้ว (ไม่มีพิกัดภูมิศาสตร์)');
+    } else {
+      let depth = $('outputDepth').value,
+        fill = Number($('maskNoData').value);
+      if (masked && (!$('maskNoData').value.trim() || (Number.isInteger(nodata) && fill !== nodata)))
+        throw Error(tr('Use the original NoData value if present.', 'ใช้ค่า NoData เดิมหากมี'));
+      const name =
+        stem + '_' + kind + (masked ? '_mask' : '_crop') + (depth === 'native' ? '' : '_' + depth + 'bit') + '.tif';
+      const size = cropBytes(source, box[2], box[3], depth);
+      let handle;
+      if (size > MEMORY_CROP_LIMIT) {
+        if (!window.showSaveFilePicker || !window.isSecureContext)
+          throw Error(
+            tr(
+              'For large TIFF crops use desktop Chrome or Edge over HTTPS. Image footprints can still export full-scene GeoJSON.',
+              'หากต้องการบันทึกภาพขนาดใหญ่ ให้ใช้ Chrome หรือ Edge บนคอมพิวเตอร์ผ่าน HTTPS ยังสร้าง GeoJSON เต็มฉากได้จากเมนูสร้างขอบเขตภาพ',
+            ),
+          );
+        handle = await window.showSaveFilePicker({
+          suggestedName: name,
+          types: [{ description: 'GeoTIFF', accept: { 'image/tiff': ['.tif', '.tiff'] } }],
+        });
+        if (handle.name === source.file.name)
+          throw Error(
+            tr(
+              'Save under a different name to protect the original.',
+              'ตั้งชื่อไฟล์ใหม่เพื่อป้องกันการเขียนทับต้นฉบับ',
+            ),
+          );
+        writer = await handle.createWritable();
+      }
+      $('cropMsg').textContent = tr('Writing TIFF…', 'กำลังบันทึก TIFF…');
+      const res = await cropTiff(
+        source,
+        ...box,
+        (v) => {
+          $('cropProgress').value = v;
+          $('cropMsg').textContent = tr('Writing TIFF ', 'กำลังบันทึก TIFF ') + Math.floor(v * 100) + '%';
+        },
+        { outputDepth: depth, shape: activeShape, noData: fill, writer, signal: controller.signal },
+      );
+      if (writer) {
+        await writer.close();
+        writer = null;
+      } else download(res.blob, name);
+      recordInventory(source, box, activeShape, res.validPixels);
+      $('cropMsg').textContent =
+        tr('Saved ', 'บันทึกแล้ว ') +
+        (handle?.name || name) +
+        (res.bigTIFF ? ' · BigTIFF' : '') +
+        ' | Min DN: ' +
+        res.mins.join(', ') +
+        ' | Max DN: ' +
+        res.maxs.join(', ');
+      const output = handle ? await handle.getFile() : new File([res.blob], name);
+      await checks(await openRaster(output));
+      if (masked) {
+        $('cropMsg').textContent +=
+          ' | ' +
+          tr('Selected pixels: ', 'พิกเซลในรูปทรง: ') +
+          (box[2] * box[3] - res.maskedPixels).toLocaleString('en-US') +
+          ' | ' +
+          tr('Masked outside: ', 'พิกเซลนอกขอบ: ') +
+          res.maskedPixels.toLocaleString('en-US');
+        $('checks').insertAdjacentHTML(
+          'beforeend',
+          '<div class="check error">' +
+            esc(
+              tr(
+                'Shape mask: vendor approval required; QC may be affected by NoData.',
+                'ตัดตามรูปทรง: ต้องยืนยันผู้ให้บริการ; NoData อาจกระทบ QC',
+              ),
+            ) +
+            '</div>',
+        );
+      }
+    }
+  } catch (e) {
+    if (writer)
+      try {
+        await writer.abort();
+      } catch {}
+    $('cropMsg').textContent = e.name === 'AbortError' ? tr('Export cancelled.', 'ยกเลิกการส่งออกแล้ว') : e.message;
+  } finally {
+    endCropTask();
+    $('cropNoDataRule').disabled = false;
+    exporting = false;
+    $('cropFile').disabled = false;
+    $('cropProgress').hidden = true;
+    draw();
+  }
+};
+function fileInfo() {
+  $('fileInfo').textContent = selected.length
+    ? selected.length +
+      ' ' +
+      tr('images selected', 'ภาพที่เลือก') +
+      ' · ' +
+      (selected.reduce((s, f) => s + f.size, 0) / 1e6).toFixed(1) +
+      ' MB'
+    : tr('Choose the SR output folder to begin.', 'เลือกโฟลเดอร์ SR Output เพื่อเริ่มต้น');
+}
+for (let k of ['files', 'folder'])
+  $(k).onchange = () => {
+    selected = Array.from($(k).files)
+      .filter((f) => /\.(tiff?|png|jpe?g)$/i.test(f.name))
+      .sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name));
+    fileInfo();
+  };
+$('reset').onclick = () => {
+  for (let [k, v] of Object.entries({
+    niqe: 5.5,
+    brisque: 45,
+    piqe: 40,
+    cutoff: 5000,
+    seed: 42,
+    bands: '1,2,3',
+    required: 2,
+    qcNoDataRule: 'theos',
+  }))
+    $(k).value = v;
+};
+function config() {
+  let thresholds = ['niqe', 'brisque', 'piqe'].map((k) => Number($(k).value)),
+    seed = Number($('seed').value),
+    bands = $('bands').value.split(',').map(Number);
+  if (
+    thresholds.some((v) => !Number.isFinite(v) || v < 0) ||
+    ['niqe', 'brisque', 'piqe', 'seed'].some((k) => !$(k).value.trim()) ||
+    !Number.isInteger(seed) ||
+    seed < 0 ||
+    seed > 4294967295 ||
+    ![1, 3].includes(bands.length) ||
+    bands.some((x) => !Number.isInteger(x) || x < 1)
+  )
+    throw Error('Invalid QC parameters');
+  let cutoff;
+  try {
+    cutoff = parseCutoff($('cutoff').value);
+  } catch {
+    throw Error(
+      tr('Sampling cutoff must be a positive whole number (pixels).', 'Sampling cutoff ต้องเป็นจำนวนเต็มบวก (พิกเซล)'),
+    );
+  }
+  return {
+    thresholds,
+    seed,
+    bands,
+    cutoff,
+    noDataMode: $('qcNoDataRule').value,
+    required: Number($('required').value),
+  };
+}
+let modelLoading = null,
+  modelAbort = null;
+function modelStatus(msg) {
+  $('modelStatus').textContent = msg;
+  $('modelLoadMsg').textContent = msg;
+}
+async function ensureModel() {
+  if (validModels(window.QC_MODELS)) return window.QC_MODELS;
+  if (modelLoading) return modelLoading;
+  modelAbort = new AbortController();
+  $('loadModels').disabled = true;
+  modelStatus(
+    tr(
+      'Downloading public NIQE / BRISQUE models — no imagery sent…',
+      'กำลังดาวน์โหลดโมเดล NIQE / BRISQUE สาธารณะ (ไม่มีการส่งภาพ)…',
+    ),
+  );
+  modelLoading = downloadModels(modelAbort.signal)
+    .then((m) => {
+      window.QC_MODELS = m;
+      modelStatus(tr('NIQE / BRISQUE models ready.', 'โหลดโมเดล NIQE / BRISQUE สำเร็จ'));
+      $('saveModels').disabled = false;
+      return m;
+    })
+    .catch((e) => {
+      modelStatus(tr('Model download failed: ', 'ดาวน์โหลดโมเดลไม่สำเร็จ: ') + e.message);
+      throw e;
+    })
+    .finally(() => {
+      modelLoading = null;
+      modelAbort = null;
+      $('loadModels').disabled = false;
+    });
+  return modelLoading;
+}
+$('loadModels').onclick = () => ensureModel().catch(() => {});
+$('saveModels').onclick = () => {
+  if (validModels(window.QC_MODELS))
+    download(
+      new Blob([JSON.stringify(window.QC_MODELS)], { type: 'application/json' }),
+      'THEOS_QC_trained_models.json',
+    );
+};
+function done() {
+  if (worker) worker.terminate();
+  worker = null;
+  $('run').disabled = false;
+  $('stop').disabled = true;
+}
+let runSeq = 0,
+  reportGenerating = false;
+const reportFiles = new WeakMap();
+$('run').onclick = async () => {
+  if (!selected.length) return ($('status').textContent = tr('No images selected', 'ยังไม่ได้เลือกภาพ'));
+  if (worker || $('run').disabled || reportGenerating) return;
+  let id = ++runSeq;
+  try {
+    let settings = config(),
+      batch = selected.slice();
+    if (
+      rows.length &&
+      !confirm(tr('Replace previous results? Export them first if needed.', 'แทนที่ผลเดิมหรือไม่ ควรส่งออกก่อน'))
+    )
+      return;
+    $('run').disabled = true;
+    $('stop').disabled = false;
+    $('status').textContent = tr('Preparing trained models…', 'กำลังเตรียมโมเดล…');
+    let model;
+    try {
+      model = await ensureModel();
+    } catch (e) {
+      if (id === runSeq) {
+        $('status').textContent = tr(
+          'Model loading failed. Retry or import a trusted JSON from Guide. No QC decision made.',
+          'โหลดโมเดลไม่สำเร็จ กรุณาลองใหม่หรือนำเข้า JSON ใน Guide ยังไม่ได้ตัดสิน QC',
+        );
+        done();
+      }
+      return;
+    }
+    if (id !== runSeq) return;
+    rows = [];
+    current = null;
+    sources = {};
+    render();
+    let wu = URL.createObjectURL(new Blob([window.QC_WORKER_SOURCE], { type: 'text/javascript' }));
+    worker = new Worker(wu);
+    URL.revokeObjectURL(wu);
+    $('progress').value = 0;
+    worker.onmessage = ({ data: d }) => {
+      if (d.type === 'model') sources = d.sources;
+      else if (d.type === 'progress') $('status').textContent = d.i + 1 + '/' + d.total + ' · ' + d.name;
+      else if (d.type === 'inventory') {
+        $('progress').value = (d.i + d.ratio * 0.85) / d.total;
+        $('status').textContent =
+          d.i +
+          1 +
+          '/' +
+          d.total +
+          ' · ' +
+          tr('Valid pixel scan ', 'ตรวจพิกเซลจริง ') +
+          Math.floor(d.ratio * 100) +
+          '% · ' +
+          d.name;
+      } else if (d.type === 'row') {
+        reportFiles.set(d.row, batch[d.i - 1]);
+        rows.push(d.row);
+        $('progress').value = d.i / d.total;
+        if (current === null) current = 0;
+        render();
+      } else if (d.type === 'done') {
+        $('status').textContent = rows.some((r) => r.status === 'ERROR')
+          ? tr('Complete with errors — review details', 'เสร็จสิ้นโดยมีข้อผิดพลาด โปรดดูรายละเอียด')
+          : tr('Complete', 'เสร็จสิ้น');
+        done();
+      } else if (d.type === 'error') {
+        $('status').textContent = d.message;
+        done();
+      }
+    };
+    worker.onerror = (e) => {
+      $('status').textContent = e.message || 'Worker failed';
+      done();
+    };
+    worker.postMessage({ files: batch, settings, model });
+  } catch (e) {
+    $('status').textContent = e.message;
+    done();
+  }
+};
+$('stop').onclick = () => {
+  runSeq++;
+  modelAbort?.abort();
+  done();
+  $('status').textContent = tr('Stopped; completed rows retained', 'หยุดแล้ว เก็บเฉพาะผลที่เสร็จ');
+};
+function stats() {
+  let c = [0, 0, 0, 0],
+    err = 0;
+  for (let r of rows)
+    if (r.status === 'ERROR') err++;
+    else c[r.passed]++;
+  let avg = [0, 1, 2].map((i) => {
+    let a = rows.map((r) => r.values[i]).filter(Number.isFinite);
+    return a.length ? a.reduce((s, x) => s + x, 0) / a.length : null;
+  });
+  return {
+    c,
+    err,
+    pass: rows.filter((r) => r.status === 'PASS').length,
+    fail: rows.filter((r) => r.status === 'FAIL').length,
+    avg,
+    total: rows.length,
+  };
+}
+const fmt = (v) => (Number.isFinite(v) ? v.toFixed(4) : '—');
+function stat(label, value, cls = '') {
+  return '<div class="stat ' + cls + '">' + esc(label) + '<strong>' + esc(value) + '</strong></div>';
+}
+function recommendations(r, language = $('lang').value) {
+  const rt = (e, h) => (language === 'TH' ? h : e);
+  let a = [];
+  r.flags.forEach((f, i) => {
+    if (f === false) a.push(['NIQE', 'BRISQUE', 'PIQE'][i] + ': ' + advice[i][language === 'TH' ? 1 : 0]);
+  });
+  if (r.status === 'FAIL')
+    a.push(
+      rt(
+        'Compare original/SR visually; document parameter changes and re-evaluate once.',
+        'เปรียบเทียบต้นฉบับกับ SR บันทึกการปรับพารามิเตอร์และประเมินซ้ำหนึ่งครั้ง',
+      ),
+    );
+  if (r.status === 'ERROR') a.push(rt('Resolve calculation error before QC decision.', 'แก้ข้อผิดพลาดก่อนตัดสิน'));
+  return a;
+}
+function render() {
+  $('qc').classList.toggle('noResults', !rows.length);
+  let s = stats(),
+    c = coverageTotals(rows),
+    a = assessedCoverageTotals(rows);
+  $('coverageSummary').textContent =
+    tr('Known valid pixels: ', 'พิกเซลข้อมูลจริงที่ทราบ: ') +
+    (c.pixelKnown ? c.pixels.toLocaleString('en-US') : '—') +
+    ' | ' +
+    tr('Known valid area sum: ', 'ผลรวมพื้นที่ข้อมูลจริง: ') +
+    (c.areaKnown ? c.areaKm2.toLocaleString('en-US', { maximumFractionDigits: 6 }) : '—') +
+    ' km² (' +
+    c.areaKnown +
+    '/' +
+    c.count +
+    ' ' +
+    tr('images', 'ภาพ') +
+    ') · ' +
+    tr('Valid evaluated windows: ', 'พื้นที่ข้อมูลจริงที่ประเมิน: ') +
+    (a.areaKnown ? a.areaKm2.toFixed(6) : '—') +
+    ' km² (' +
+    a.areaKnown +
+    '/' +
+    c.count +
+    ')';
+  $('appliedRule').textContent = rows.length
+    ? tr('Applied batch rule: ', 'เกณฑ์ที่ใช้ในชุดนี้: ') + (rows[0].settings.required ?? 2) + '/3'
+    : tr('Choose acceptance rule before running QC.', 'เลือกเกณฑ์ก่อนเริ่ม QC');
+  $('stats').innerHTML =
+    stat(tr('Images', 'ภาพทั้งหมด'), s.total) +
+    stat('PASS', s.pass, 'pass') +
+    stat('FAIL', s.fail, 'fail') +
+    stat('ERROR', s.err, 'error');
+  $('dist').innerHTML = [3, 2, 1, 0]
+    .map(
+      (i) =>
+        '<div class="dist">' +
+        i +
+        '/3 · <b>' +
+        s.c[i] +
+        '</b><div class="bar"><i style="width:' +
+        (100 * s.c[i]) / Math.max(1, s.total) +
+        '%"></i></div></div>',
+    )
+    .join('');
+  $('avgs').innerHTML = s.avg.map((x, i) => stat(['NIQE', 'BRISQUE', 'PIQE'][i] + ' avg', fmt(x))).join('');
+  $('rows').innerHTML = rows
+    .map(
+      (r, i) =>
+        '<tr tabindex="0" data-i="' +
+        i +
+        '"><td>' +
+        esc(r.name) +
+        '<small class="row-coverage">' +
+        (Number.isFinite(r.pixels) ? r.pixels.toLocaleString('en-US') + ' px' : '—') +
+        ' · ' +
+        (Number.isFinite(r.areaKm2) ? r.areaKm2.toFixed(6) + ' km²' : '—') +
+        '</small></td>' +
+        r.values
+          .map(
+            (v, j) =>
+              '<td class="' +
+              (r.flags[j] === null ? 'error' : r.flags[j] ? 'pass' : 'fail') +
+              '">' +
+              fmt(v) +
+              ' ' +
+              (r.flags[j] === null ? '?' : r.flags[j] ? '✓' : '✕') +
+              '</td>',
+          )
+          .join('') +
+        '<td>' +
+        r.passed +
+        '/3</td><td class="' +
+        r.status.toLowerCase() +
+        '">' +
+        r.status +
+        '</td><td>' +
+        r.seconds.toFixed(2) +
+        '</td><td>' +
+        r.method +
+        '</td></tr>',
+    )
+    .join('');
+  $('rows')
+    .querySelectorAll('tr')
+    .forEach((el) => {
+      el.onclick = () => {
+        current = +el.dataset.i;
+        detail();
+      };
+      el.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          el.click();
+        }
+      };
+    });
+  detail();
+  for (let k of ['csv', 'json', 'print']) $(k).disabled = !rows.length || (k === 'print' && reportGenerating);
+}
+function detail() {
+  let r = rows[current];
+  $('detail').textContent = r
+    ? [
+        r.name,
+        r.w +
+          ' × ' +
+          r.h +
+          ' | ' +
+          r.method +
+          ' | seed=' +
+          r.settings.seed +
+          ' | thresholds=' +
+          r.settings.thresholds.join(', '),
+        ...r.errors,
+        ...recommendations(r),
+      ].join('\n')
+    : tr('Select an image row to review details.', 'เลือกแถวภาพเพื่อดูรายละเอียด');
+}
+function csvcell(x) {
+  let s = String(x ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return '"' + s.replaceAll('"', '""') + '"';
+}
+$('csv').onclick = () => {
+  let header = [
+    'File',
+    'Width',
+    'Height',
+    'Grid pixels',
+    'NoData pixels',
+    'NoData rule',
+    'Evaluated valid pixels',
+    'Valid pixels',
+    'Valid area km2',
+    'CRS',
+    'NIQE',
+    'BRISQUE',
+    'PIQE',
+    'NIQE status',
+    'BRISQUE status',
+    'PIQE status',
+    'Passed',
+    'QC',
+    'Seconds',
+    'Method',
+    'Thresholds',
+    'Required metrics',
+    'Seed',
+    'Bands',
+    'Samples',
+    'Errors',
+  ];
+  let data = rows.map((r) => [
+    r.name,
+    r.w,
+    r.h,
+    r.gridPixels,
+    r.noDataPixels,
+    r.noDataRule,
+    r.evaluatedValidPixels,
+    r.pixels,
+    r.areaKm2,
+    r.crs,
+    ...r.values,
+    ...r.flags.map((v) => (v === null ? 'ERROR' : v ? 'PASS' : 'FAIL')),
+    r.passed,
+    r.status,
+    r.seconds,
+    r.method,
+    r.settings.thresholds,
+    r.settings.required ?? 2,
+    r.settings.seed,
+    r.settings.bands,
+    JSON.stringify(r.samples),
+    r.errors.join('; '),
+  ]);
+  download(
+    new Blob(['\ufeff' + [header, ...data].map((r) => r.map(csvcell).join(',')).join('\r\n')], { type: 'text/csv' }),
+    'THEOS_SR_QC.csv',
+  );
+};
+$('json').onclick = () =>
+  download(
+    new Blob(
+      [JSON.stringify({ version: '5.1.0-browser', sources, created: new Date().toISOString(), rows }, null, 2)],
+      { type: 'application/json' },
+    ),
+    'THEOS_SR_QC_audit.json',
+  );
+$('reportDate').value = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+$('print').onclick = async () => {
+  if (!rows.length || reportGenerating) return;
+  const opts = {
+    title: $('reportTitle').value,
+    date: $('reportDate').value,
+    lang: $('reportLang').value,
+    ref: $('reportRef').value,
+    author: $('reportAuthor').value,
+    reviewer: $('reportReviewer').value,
+    coverage: $('reportCoverage').checked,
+    summary: $('reportSummary').checked,
+    results: $('reportResults').checked,
+    quicklook: $('reportQuicklook').value,
+    time: $('reportTime').checked,
+    method: $('reportMethod').checked,
+    guidance: $('advice').checked,
+    sign: $('reportSign').checked,
+  };
+  if (!opts.date) {
+    $('reportDate').reportValidity();
+    $('reportMsg').textContent = tr('Please enter a report date.', 'กรุณาระบุวันที่รายงาน');
+    return;
+  }
+  const snapshot = rows.slice();
+  reportGenerating = true;
+  $('print').disabled = true;
+  try {
+    let missing = 0;
+    const results = [];
+    for (let i = 0; i < snapshot.length; i++) {
+      const row = snapshot[i];
+      let quicklook = null;
+      if (opts.results && opts.quicklook !== 'off') {
+        $('reportMsg').textContent =
+          tr('Preparing quicklooks ', 'กำลังสร้างภาพตัวอย่าง ') + (i + 1) + '/' + snapshot.length;
+        try {
+          const file = reportFiles.get(row);
+          if (!file) throw Error('Original file unavailable');
+          quicklook = await createQuicklook(file, row);
+        } catch (e) {
+          missing++;
+        }
+      }
+      results.push({ ...row, quicklook });
+    }
+    const html = makeReport(results, opts, recommendations);
+    download(new Blob([html], { type: 'text/html' }), 'THEOS_SR_QC_report_' + opts.date + '.html');
+    $('reportMsg').textContent =
+      tr(
+        'Report downloaded. Open the HTML file and select Print / Save as PDF.',
+        'ดาวน์โหลดรายงานแล้ว เปิดไฟล์ HTML แล้วเลือกพิมพ์ / บันทึก PDF',
+      ) + (missing ? ' · ' + missing + ' ' + tr('quicklook(s) unavailable', 'ภาพตัวอย่างไม่พร้อม') : '');
+  } catch (e) {
+    $('reportMsg').textContent = tr('Report generation failed: ', 'สร้างรายงานไม่สำเร็จ: ') + e.message;
+  } finally {
+    reportGenerating = false;
+    $('print').disabled = !rows.length;
+  }
+};
+$('modelFile').onchange = async () => {
+  try {
+    let f = $('modelFile').files[0];
+    if (!f) return;
+    let m = JSON.parse(await f.text()),
+      v = m.brisque,
+      n = m.niqe,
+      fin = (a) => Array.isArray(a) && a.every(Number.isFinite);
+    if (
+      !fin(n?.mu) ||
+      n.mu.length !== 36 ||
+      !Array.isArray(n.cov) ||
+      n.cov.length !== 36 ||
+      !n.cov.every((a) => fin(a) && a.length === 36) ||
+      !fin(v?.coef) ||
+      !v.coef.length ||
+      !Array.isArray(v.sv) ||
+      v.sv.length !== v.coef.length ||
+      !v.sv.every((a) => fin(a) && a.length === 36) ||
+      !fin(v.lo) ||
+      !fin(v.hi) ||
+      v.lo.length !== 36 ||
+      v.hi.length !== 36 ||
+      !v.hi.every((x, i) => x > v.lo[i]) ||
+      !Number.isFinite(v.rho) ||
+      !Number.isFinite(v.gamma) ||
+      v.gamma <= 0
+    )
+      throw Error('Invalid trained-model schema');
+    window.QC_MODELS = m;
+    $('saveModels').disabled = false;
+    $('modelLoadMsg').textContent = tr(
+      'Loaded local model. Its source must be verified before acceptance.',
+      'โหลดโมเดลในเครื่องแล้ว โปรดตรวจสอบแหล่งที่มาก่อนใช้ตรวจรับ',
+    );
+    lang();
+  } catch (e) {
+    $('modelLoadMsg').textContent = e.message;
+  }
+};
+function updateThemeLabel() {
+  let dark = document.documentElement.dataset.theme !== 'light';
+  $('themeIcon').innerHTML =
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.75">' +
+    (dark
+      ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>'
+      : '<path d="M21 14a9 9 0 1 1-11-11a8 8 0 0 0 11 11Z"/>') +
+    '</svg>';
+  $('themeLabel').textContent = dark ? tr('Light', 'สว่าง') : tr('Dark', 'มืด');
+  $('themeToggle').setAttribute(
+    'aria-label',
+    dark ? tr('Switch to light theme', 'เปลี่ยนเป็นโหมดสว่าง') : tr('Switch to dark theme', 'เปลี่ยนเป็นโหมดมืด'),
+  );
+}
+try {
+  let stored = localStorage.getItem('theos-theme');
+  if (stored === 'light' || stored === 'dark') document.documentElement.dataset.theme = stored;
+} catch {}
+$('themeToggle').onclick = () => {
+  let theme = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = theme;
+  try {
+    localStorage.setItem('theos-theme', theme);
+  } catch {}
+  updateThemeLabel();
+};
+initComparison();
+initParameterHints();
+lang();
+function refreshQCChoice() {
+  $('activeChoice').textContent =
+    tr('Acceptance ', 'เกณฑ์ผ่าน ') +
+    $('required').value +
+    '/3  ·  NIQE ≤ ' +
+    $('niqe').value +
+    '   /   BRISQUE ≤ ' +
+    $('brisque').value +
+    '   /   PIQE ≤ ' +
+    $('piqe').value;
+}
+for (let key of ['lang', 'required', 'niqe', 'brisque', 'piqe']) $(key).addEventListener('input', refreshQCChoice);
+$('reset').addEventListener('click', refreshQCChoice);
+refreshQCChoice();
+
+new ResizeObserver(() => {
+  let c = canvas(),
+    b = c.getBoundingClientRect();
+  if (!b.width || !b.height) return;
+  const d = Math.min(2, window.devicePixelRatio || 1, Math.sqrt(4e6 / (b.width * b.height))),
+    w = Math.round(b.width * d),
+    h = Math.round(b.height * d);
+  if (w === c.width && h === c.height) return;
+  c.width = w;
+  c.height = h;
+  draw();
+  if (r && baseCanvas) scheduleDetail();
+}).observe(canvas());
+$('saveModels').disabled = !validModels(window.QC_MODELS);
+
+const stage = document.querySelector('.canvasbox');
+$('openFromStage').onclick = () => $('cropFile').click();
+stage.ondragover = (e) => {
+  e.preventDefault();
+  stage.classList.add('dropping');
+};
+stage.ondragleave = () => stage.classList.remove('dropping');
+stage.ondrop = (e) => {
+  e.preventDefault();
+  stage.classList.remove('dropping');
+  if (!e.dataTransfer.files.length || $('cropFile').disabled) return;
+  $('cropFile').files = e.dataTransfer.files;
+  $('cropFile').dispatchEvent(new Event('change'));
+};
+
+// Full-resolution scanning runs outside the UI thread. No File ever leaves this browser here.
+function scanFile(request, signal, progress = () => {}) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(new Blob([window.FOOTPRINT_SOURCE], { type: 'text/javascript' }));
+    let task;
+    try {
+      task = new Worker(url);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    const finish = (error, value) => {
+      task.terminate();
+      signal?.removeEventListener('abort', cancel);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const cancel = () => finish(new DOMException('Scan stopped', 'AbortError'));
+    if (signal?.aborted) return cancel();
+    signal?.addEventListener('abort', cancel, { once: true });
+    task.onmessage = ({ data }) => {
+      if (data.progress != null) progress(data.progress);
+      else finish(data.error ? Error(data.error) : null, data.result);
+    };
+    task.onerror = (e) => finish(Error(e.message || 'Local worker could not run'));
+    try {
+      task.postMessage(request);
+    } catch (e) {
+      finish(e);
+    }
+  });
+}
+function managedCropTask() {
+  const controller = new AbortController();
+  $('cropAbort').hidden = false;
+  $('cropAbort').onclick = () => controller.abort();
+  return controller;
+}
+function endCropTask() {
+  $('cropAbort').hidden = true;
+  $('cropAbort').onclick = null;
+}
+async function generateArea(src, box, shape, props, progress, signal) {
+  const answer = await scanFile({ file: src.file, mode: src.noDataMode, box, shape, props }, signal, progress);
+  if (!answer.footprint) {
+    const s = answer.stats;
+    throw Error(answer.warning + (s ? ' · ' + s.pixels.toLocaleString('en-US') + ' valid px' : ''));
+  }
+  return answer;
+}
+
+(() => {
+  const panel = $('footprintDialog'),
+    results = $('fpResults'),
+    status = $('fpStatus'),
+    progress = $('fpProgress');
+  const number = (n) => n.toLocaleString('en-US');
+  const area = (n) => (n == null ? '—' : n > 0 && n < 0.000001 ? '<0.000001 km²' : n.toFixed(6) + ' km²');
+  const sizes = (n) => (n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : (n / 1e6).toFixed(2) + ' MB');
+  let queue = [],
+    completed = [],
+    run = null;
+  const planning = () => $('fpKind').value === 'bounds';
+  function hint() {
+    $('fpNoData').disabled = $('fpRole').disabled = !!run || planning();
+    $('fpHint').textContent = planning()
+      ? tr(
+          'Includes black borders. Planning only, with no valid area or registration.',
+          'รวมขอบดำ ใช้วางแผนเท่านั้น ไม่มีจำนวนพิกเซลหรือพื้นที่ข้อมูลจริง และใช้ลงทะเบียนไม่ได้',
+        )
+      : ($('fpNoData').value === 'theos'
+          ? tr(
+              'A pixel is excluded only when all data bands are zero, including NIR. An explicit nonzero NoData tag takes priority.',
+              'ตัดพิกเซลเมื่อทุกแบนด์รวม NIR เป็น 0 ถ้าไฟล์ระบุค่า NoData อื่นจะใช้ค่านั้นก่อน',
+            )
+          : tr(
+              'Use file tags and alpha only. Untagged zeros are included.',
+              'อ่านค่า NoData และ Alpha จากไฟล์ รวมพิกเซลศูนย์เมื่อไม่มีแท็ก',
+            )) +
+        ($('fpRole').value === 'sr'
+          ? tr(' SR outputs start at Pending QC.', ' ผล SR เริ่มที่ Pending QC')
+          : tr(' Sources start at Reserved.', ' ภาพต้นฉบับเริ่มที่ Reserved'));
+  }
+  function state() {
+    for (const id of ['fpFiles', 'fpFolder', 'fpKind', 'fpCurrent', 'fpClose']) $(id).disabled = !!run;
+    $('fpCurrent').hidden = !r?.im;
+    $('fpStart').disabled = !!run || !queue.length;
+    $('fpStop').hidden = progress.hidden = !run;
+    $('fpAll').hidden = !!run || completed.length < 2;
+    hint();
+  }
+  function choose(files) {
+    if (run) return;
+    queue = Array.from(files).filter((file) => TIFF.test(file.name));
+    progress.value = 0;
+    status.textContent = queue.length
+      ? number(queue.length) +
+        tr(' selected · ', ' ไฟล์ที่เลือก · ') +
+        sizes(queue.reduce((s, f) => s + f.size, 0)) +
+        ' · ' +
+        queue[0].name +
+        (queue.length > 1 ? ' …' : '')
+      : tr('Choose .tif or .tiff files.', 'เลือกไฟล์ .tif หรือ .tiff');
+    state();
+  }
+  const btn = (label, click, style = 'secondary') => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.className = style;
+    b.onclick = click;
+    return b;
+  };
+  function drawMini(g) {
+    const poly = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
+    const [x, y, X, Y] = scanBounds([{ geometry: g }]);
+    const c = document.createElement('canvas');
+    c.width = 192;
+    c.height = 142;
+    c.setAttribute('aria-hidden', 'true');
+    const ctx = c.getContext('2d'),
+      k = Math.cos(((y + Y) * Math.PI) / 360);
+    const scale = Math.min(166 / ((X - x) * k), 116 / (Y - y));
+    ctx.fillStyle = '#2dbbad69';
+    ctx.strokeStyle = '#64eee0';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    for (const polygon of poly)
+      for (const ring of polygon) {
+        ring.forEach(([u, v], i) =>
+          ctx[i === 0 ? 'moveTo' : 'lineTo'](96 + (u - (x + X) / 2) * scale * k, 71 - (v - (y + Y) / 2) * scale),
+        );
+        ctx.closePath();
+      }
+    ctx.fill('evenodd');
+    ctx.stroke();
+    return c;
+  }
+  function save(fc, name) {
+    const blob = new Blob([JSON.stringify(fc)], { type: 'application/geo+json' });
+    if (blob.size > 50 * 1024 ** 2) {
+      status.textContent = tr(
+        'Combined GeoJSON exceeds 50 MiB. Save individual results.',
+        'ไฟล์รวมเกิน 50 MiB กรุณาดาวน์โหลดแยกรายไฟล์',
+      );
+      return;
+    }
+    download(blob, name + '.geojson');
+  }
+  function row(file, answer) {
+    const { footprint, warning, info, stats: s, props, planning: fast } = answer;
+    const card = document.createElement('article');
+    card.className = 'fpCard';
+    if (footprint) card.append(drawMini(footprint.features[0].geometry));
+    else {
+      const error = document.createElement('strong');
+      error.className = 'fpError';
+      error.textContent = '!';
+      card.append(error);
+    }
+    const content = document.createElement('div');
+    const line = (tag, text, cls = '') => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      el.className = cls;
+      content.append(el);
+    };
+    line('strong', file.webkitRelativePath || file.name);
+    if (info)
+      line(
+        'small',
+        number(info.w) +
+          ' × ' +
+          number(info.h) +
+          ' · ' +
+          info.n +
+          tr(' bands', ' แบนด์') +
+          (info.big ? ' · BigTIFF' : ' · TIFF') +
+          ' · ' +
+          sizes(info.bytes),
+      );
+    if (s) {
+      line(
+        'div',
+        tr('Valid ', 'มีข้อมูล ') +
+          number(s.pixels) +
+          ' px · ' +
+          area(s.areaKm2) +
+          ' · ' +
+          (s.pixels > 0 && s.pixels * 10000 < s.gridPixels ? '<0.01' : ((100 * s.pixels) / s.gridPixels).toFixed(2)) +
+          '%',
+        'fpValid',
+      );
+      line(
+        'small',
+        'NoData ' +
+          number(s.noDataPixels) +
+          ' px · ' +
+          tr('Grid ', 'กริด ') +
+          number(s.gridPixels) +
+          ' px · ' +
+          (s.crs ? 'EPSG:' + s.crs : '—'),
+      );
+      line('small', s.noDataRule + ' · ' + props.status);
+    } else if (fast && footprint) line('div', tr('Bounds only · planning', 'เฉพาะกรอบภาพ · วางแผน'), 'fpWarn');
+    if (warning) line('div', warning, 'fpWarn');
+    card.append(content);
+    if (footprint) {
+      completed.push(answer);
+      const actions = document.createElement('div');
+      actions.className = 'row';
+      const name = file.name.replace(/\.tiff?$/i, '') + (fast ? '_bounds' : '_valid_' + props.jobId.slice(-8));
+      actions.append(
+        btn('GeoJSON', () => save(footprint, name), 'primary'),
+        btn(tr('Coverage', 'ตรวจพื้นที่'), () => {
+          panel.close();
+          panel.dispatchEvent(new CustomEvent('show-footprint', { detail: answer }));
+        }),
+      );
+      card.append(actions);
+    }
+    results.append(card);
+  }
+  function totals() {
+    const items = completed.map((a) => a.stats).filter(Boolean);
+    const known = items.filter((a) => a.areaKm2 != null);
+    $('fpSummary').textContent = items.length
+      ? tr('Exportable · ', 'ส่งออกได้ ') +
+        items.length +
+        tr(' scenes · ', ' ภาพ · ') +
+        number(items.reduce((n, s) => n + s.pixels, 0)) +
+        ' px · ' +
+        area(known.length ? known.reduce((n, s) => n + s.areaKm2, 0) : null) +
+        tr(' (sum, may overlap)', ' (ผลรวม อาจซ้อนกัน)') +
+        (items.length !== known.length
+          ? ' · ' + known.length + '/' + items.length + tr(' areas known', ' ทราบพื้นที่')
+          : '')
+      : '';
+  }
+  $('fpAll').onclick = () =>
+    save(
+      { type: 'FeatureCollection', features: completed.flatMap((x) => x.footprint.features) },
+      completed[0].planning ? 'THEOS_planning_bounds' : 'THEOS_valid_footprints',
+    );
+  $('fpStart').onclick = async () => {
+    if (run || !queue.length) return;
+    if (
+      results.children.length &&
+      !confirm(
+        tr(
+          'Replace previous results? Save any needed files first.',
+          'แทนที่ผลเดิมหรือไม่ กรุณาบันทึกไฟล์ที่ต้องการก่อน',
+        ),
+      )
+    )
+      return;
+    run = new AbortController();
+    completed = [];
+    results.replaceChildren();
+    totals();
+    state();
+    progress.value = 0;
+    const mode = $('fpNoData').value,
+      fast = planning(),
+      after = $('fpRole').value === 'sr';
+    let totalVertices = 0,
+      i = 0;
+    try {
+      for (; i < queue.length; i++) {
+        if (run.signal.aborted) break;
+        const file = queue[i],
+          job = 'SR-' + (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + i);
+        const props = { ...cropMetadata(file.name, job, new Date().toISOString()), cropMode: 'full-scene' };
+        if (after) {
+          props.status = 'Pending QC';
+          props.archiveAsset = file.name;
+        }
+        const update = (v) => {
+          status.textContent = i + 1 + ' / ' + queue.length + ' · ' + Math.floor(v * 100) + '% · ' + file.name;
+          progress.value = (i + v) / queue.length;
+        };
+        update(0);
+        try {
+          const answer = await scanFile({ file, mode, props, planning: fast }, run.signal, update);
+          row(file, { ...answer, props, planning: fast });
+          if (answer.footprint) {
+            const g = answer.footprint.features[0].geometry;
+            for (const poly of g.type === 'Polygon' ? [g.coordinates] : g.coordinates)
+              for (const ring of poly) totalVertices += ring.length;
+          }
+        } catch (e) {
+          if (e.name === 'AbortError') break;
+          row(file, { warning: e.message });
+        }
+        update(1);
+        totals();
+        if (i + 1 < queue.length && totalVertices > 1000000) {
+          i++;
+          break;
+        }
+      }
+      status.textContent =
+        (i === queue.length
+          ? tr('Finished', 'เสร็จแล้ว')
+          : run.signal.aborted
+            ? tr('Stopped', 'หยุดแล้ว')
+            : tr(
+                'Memory safeguard. Save results and select remaining files.',
+                'ถึงขีดจำกัดหน่วยความจำ บันทึกผลแล้วเลือกไฟล์ที่เหลือ',
+              )) +
+        ' · ' +
+        i +
+        '/' +
+        queue.length +
+        tr(' checked · ', ' ตรวจแล้ว · ') +
+        completed.length +
+        tr(' ready · ', ' พร้อม · ') +
+        (i - completed.length) +
+        tr(' to review', ' ต้องตรวจสอบ');
+    } finally {
+      run = null;
+      state();
+      results.firstChild?.scrollIntoView({ block: 'nearest' });
+    }
+  };
+  $('fpStop').onclick = () => run?.abort();
+  for (const id of ['fpFiles', 'fpFolder'])
+    $(id).onchange = () => {
+      choose($(id).files);
+      $(id).value = '';
+    };
+  $('fpCurrent').onclick = () => {
+    if (r?.im) choose([r.file]);
+  };
+  $('fpKind').onchange = $('fpNoData').onchange = $('fpRole').onchange = hint;
+  $('fpClose').onclick = () => panel.close();
+  panel.addEventListener('cancel', (e) => {
+    if (run) e.preventDefault();
+  });
+  $('fpCoverage').onclick = $('fpOpen').onclick = () => {
+    if (!queue.length && r?.im) {
+      $('fpNoData').value = $('cropNoDataRule').value;
+      choose([r.file]);
+    }
+    if (!queue.length) choose([]);
+    state();
+    panel.showModal();
+  };
+})();
 
 // Shared helpers for crop metadata and Google Drive setup.
 // Deployment defaults are public identifiers, not secrets or access tokens.
@@ -1664,13 +3858,12 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     if (window.google?.accounts?.oauth2) return Promise.resolve();
     return (
       sdkPromise ||
-      (sdkPromise = loadScript(
-        'https://accounts.google.com/gsi/client',
-        () => window.google?.accounts?.oauth2,
-      ).catch((e) => {
-        sdkPromise = null;
-        throw e;
-      }))
+      (sdkPromise = loadScript('https://accounts.google.com/gsi/client', () => window.google?.accounts?.oauth2).catch(
+        (e) => {
+          sdkPromise = null;
+          throw e;
+        },
+      ))
     );
   }
   function authMessage(code) {
@@ -1745,10 +3938,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       if (!window.google?.accounts?.oauth2) {
         lockDrive(true);
         authPending = true;
-        driveState(
-          'busy',
-          tr('Settings saved. Loading Google sign-in…', 'บันทึกค่าแล้ว กำลังโหลด Google Sign-in…'),
-        );
+        driveState('busy', tr('Settings saved. Loading Google sign-in…', 'บันทึกค่าแล้ว กำลังโหลด Google Sign-in…'));
         try {
           await preloadSDK();
         } catch (e) {
@@ -2052,10 +4242,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
         ),
       );
       let [regName, arcName] = await Promise.all([verifyFolder(s.reg, 'Registry'), verifyFolder(s.arc, 'Archive')]);
-      driveState(
-        'busy',
-        tr('Folders verified. Reading registry and archive…', 'ตรวจโฟลเดอร์แล้ว กำลังอ่านข้อมูล…'),
-      );
+      driveState('busy', tr('Folders verified. Reading registry and archive…', 'ตรวจโฟลเดอร์แล้ว กำลังอ่านข้อมูล…'));
       let [files, assets] = await Promise.all([listFolder(s.reg), listFolder(s.arc)]),
         fresh = new Map(),
         errs = [],
@@ -2250,6 +4437,30 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
   function inferName(name) {
     applyMetadata(cropMetadata(name, R('regJob').value, now()));
   }
+  R('footprintDialog').addEventListener('show-footprint', ({ detail }) => {
+    pendingQuery++;
+    newJob();
+    scan = detail.stats;
+    candidate = detail.footprint;
+    const p = detail.props;
+    applyMetadata(p);
+    R('regStatus').value = p.status;
+    R('regAsset').value = p.archiveAsset;
+    view = null;
+    go('registry');
+    renderRegistry();
+    msg(
+      detail.planning
+        ? tr(
+            'Planning bounds include NoData. Use a full scan to register.',
+            'กรอบด่วนรวม NoData ต้องสแกนเต็มภาพก่อนลงทะเบียน',
+          )
+        : tr(
+            'Valid footprint ready. Verify scene, acquisition UTC and job ID in Details.',
+            'ขอบเขตพร้อมแล้ว ตรวจรหัสฉาก เวลาถ่าย UTC และรหัสงานในรายละเอียด',
+          ),
+    );
+  });
   async function loadCandidate(src, box, mask, q = null) {
     const stage = ++pendingQuery;
     candidate = null;
@@ -2257,12 +4468,13 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     newJob();
     inferName(src.file.name);
     renderRegistry();
-    let result = await scanValid(src, box, mask, true, (v) =>
-      msg(tr('Scanning valid pixels: ', 'ตรวจพิกเซลที่มีข้อมูล: ') + Math.round(v * 100) + '%'),
-    );
+    const result = await generateArea(src, box, mask, { sourceFilename: src.file.name }, (v) => {
+      if (stage === pendingQuery)
+        msg(tr('Scanning valid pixels ', 'ตรวจพิกเซลที่มีข้อมูล ') + Math.round(v * 100) + '%');
+    });
     if (stage !== pendingQuery) return false;
-    scan = result;
-    candidate = makeFootprint(src, scan, { sourceFilename: src.file.name });
+    scan = result.stats;
+    candidate = result.footprint;
     quality = q;
     if (q) {
       R('regStatus').value = q.status === 'PASS' ? 'QC Passed' : q.status === 'FAIL' ? 'QC Failed' : 'Pending QC';
@@ -2284,8 +4496,10 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       box = coords(),
       kind = R('cropShape').value,
       mask = kind !== 'rect' && R('maskMode').value === 'mask' ? JSON.parse(JSON.stringify(shape)) : null,
-      key = JSON.stringify([box, mask]);
+      key = JSON.stringify([box, mask, src.noDataMode]);
     const say = (s) => (R('cropMsg').textContent = s);
+    const controller = typeof managedCropTask === 'function' ? managedCropTask() : null;
+    R('cropNoDataRule').disabled = true;
     try {
       exporting = true;
       R('cropGeo').disabled = R('cropMap').disabled = R('exportCrop').disabled = R('cropFile').disabled = true;
@@ -2293,21 +4507,26 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       R('cropProgress').value = 0;
       let cached = cropCache;
       if (!cached || cached.src !== src || cached.key !== key) {
-        say(tr('Scanning valid pixels (excluding explicit NoData)…', 'กำลังนับพิกเซลที่มีข้อมูล (ไม่รวม NoData)…'));
+        say(tr('Scanning original pixels…', 'กำลังนับพิกเซลที่มีข้อมูล (ไม่รวม NoData)…'));
         const job =
           'SR-' +
-          (globalThis.crypto?.randomUUID?.() ||
-            Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+          (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
         const metadata = {
           ...cropMetadata(src.file.name, job, now()),
           cropMode: mask ? 'mask' : 'bounds',
           cropPixelWindow: box,
         };
-        const stats = await scanValid(src, box, mask, true, (v) => {
+        const update = (v) => {
           R('cropProgress').value = v;
-          say(tr('Scanning valid pixels: ', 'ตรวจพิกเซลที่มีข้อมูล: ') + Math.round(v * 100) + '%');
-        });
-        cached = cropCache = { src, key, metadata, stats, footprint: makeFootprint(src, stats, metadata) };
+          say(tr('Scanning valid pixels ', 'ตรวจพิกเซลที่มีข้อมูล ') + Math.round(v * 100) + '%');
+        };
+        if (typeof generateArea === 'function') {
+          const { stats, footprint } = await generateArea(src, box, mask, metadata, update, controller?.signal);
+          cached = cropCache = { src, key, metadata, stats, footprint };
+        } else {
+          const stats = await scanValid(src, box, mask, true, update);
+          cached = cropCache = { src, key, metadata, stats, footprint: makeFootprint(src, stats, metadata) };
+        }
       }
       if (typeof recordInventory === 'function') recordInventory(src, box, mask, cached.stats.pixels);
       const info = num(cached.stats.pixels) + ' px · ' + num(cached.stats.areaKm2) + ' km²';
@@ -2342,8 +4561,10 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
         );
       }
     } catch (e) {
-      say('⚠ ' + e.message);
+      say(e.name === 'AbortError' ? tr('Scan cancelled.', 'ยกเลิกแล้ว') : '⚠ ' + e.message);
     } finally {
+      if (controller) endCropTask();
+      R('cropNoDataRule').disabled = false;
       exporting = false;
       R('cropFile').disabled = false;
       R('cropProgress').hidden = true;
@@ -2363,6 +4584,11 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       if (!file) throw Error('Select assessed image row first');
       go('registry');
       let src = await openRaster(file);
+      src.noDataMode = row.settings.noDataMode || 'theos';
+      if (!src.im)
+        throw Error(
+          tr('Registration requires the georeferenced SR GeoTIFF.', 'ลงทะเบียนด้วย GeoTIFF ผลลัพธ์ SR ที่มีพิกัด'),
+        );
       try {
         let q = {
           status: row.status,
@@ -2371,6 +4597,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
           thresholds: row.settings.thresholds,
           required: row.settings.required,
           method: row.method,
+          noDataRule: row.noDataRule,
           processedAt: now(),
         };
         if ((await loadCandidate(src, [0, 0, src.w, src.h], null, q)) === false) return;
@@ -2770,12 +4997,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     R('clearAOI').hidden = R('editJob').hidden = !active;
     R('regRemaining').hidden = !active;
     R('regRemaining').disabled = !canExport();
-    R('useRemaining').hidden = !(
-      canExport() &&
-      snapshot &&
-      snapshot.file === r?.file &&
-      overlap?.ratios[2] < 0.999999
-    );
+    R('useRemaining').hidden = !(canExport() && snapshot && snapshot.file === r?.file && overlap?.ratios[2] < 0.999999);
     R('printMap').hidden = !overlap || !active;
     R('regExisting').hidden = active && !focusId && !overlap?.hits.length;
     R('regExisting').disabled = !!(active && inFlight);
@@ -2833,9 +5055,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
         el(
           'small',
           '',
-          tr('Inspecting ', 'กำลังดูงาน ') +
-            focusId +
-            tr(' · excluded from comparison', ' · เทียบกับงานอื่นเท่านั้น'),
+          tr('Inspecting ', 'กำลังดูงาน ') + focusId + tr(' · excluded from comparison', ' · เทียบกับงานอื่นเท่านั้น'),
         ),
       );
     let size = el('div', 'areatotal');
@@ -2846,12 +5066,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     title.append(size);
     if (!sourceConfirmed)
       box.append(
-        button(
-          tr('Confirm scene & time', 'ตรวจสอบและยืนยันข้อมูลฉาก'),
-          () => R('editJob').click(),
-          'verify',
-          'info',
-        ),
+        button(tr('Confirm scene & time', 'ตรวจสอบและยืนยันข้อมูลฉาก'), () => R('editJob').click(), 'verify', 'info'),
       );
     if (inFlight || calcError || !overlap) {
       box.append(
@@ -2893,11 +5108,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     let unknowns = unknown.length > 0 || localErrors;
     if (!isRecent() && remote.size)
       box.append(
-        el(
-          'p',
-          'warning',
-          tr('Stale data. Refresh to enable export.', 'ข้อมูลเดิมอาจล้าสมัย กรุณาอัปเดตก่อนส่งออก'),
-        ),
+        el('p', 'warning', tr('Stale data. Refresh to enable export.', 'ข้อมูลเดิมอาจล้าสมัย กรุณาอัปเดตก่อนส่งออก')),
       );
     if (unknown.length || localErrors)
       box.append(
@@ -3534,10 +5745,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       const current = () => alive() && !ctrl.signal.aborted;
       stage.parentElement?.querySelector('.previewHint')?.remove();
       stage.querySelector('.previewAction')?.remove();
-      setBadge(
-        explicit ? tr('Reading TIFF…', 'กำลังอ่าน TIFF…') : tr('Loading preview…', 'กำลังโหลดภาพ…'),
-        'loading',
-      );
+      setBadge(explicit ? tr('Reading TIFF…', 'กำลังอ่าน TIFF…') : tr('Loading preview…', 'กำลังโหลดภาพ…'), 'loading');
       if (explicit) {
         stage.append(
           button(
@@ -3770,9 +5978,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
           .map((rec) => [rec, getAsset(rec)])
           .filter(([rec, a]) => {
             if (filter === 'strict')
-              return (
-                rec.props.status === 'QC Passed' && rec.props.qc?.passed === 3 && rec.props.qc?.status === 'PASS'
-              );
+              return rec.props.status === 'QC Passed' && rec.props.qc?.passed === 3 && rec.props.qc?.status === 'PASS';
             if (filter === 'unlinked') return ['missing', 'ambiguous', 'unlinked', 'waiting'].includes(a.state);
             if (filter === 'ready') return a.state === 'ready';
             return filter === 'all' || filter === rec.props.status;
@@ -3876,9 +6082,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       list.append(b);
     }
     if (matches.length > 80)
-      list.append(
-        el('p', '', tr('Showing 80. Narrow your search.', 'แสดง 80 รายการแรก ระบุชื่อเพิ่มเติมเพื่อค้นหา')),
-      );
+      list.append(el('p', '', tr('Showing 80. Narrow your search.', 'แสดง 80 รายการแรก ระบุชื่อเพิ่มเติมเพื่อค้นหา')));
     if (!matches.length) list.append(el('p', '', tr('No matching file.', 'ไม่พบไฟล์ที่ตรงกัน')));
   }
   R('pickFilter').oninput = () => {
@@ -3944,8 +6148,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     },
     world = (p) => [
       (p[0] + 180) / 360,
-      (1 - Math.asinh(Math.tan((Math.max(-85.05112878, Math.min(85.05112878, p[1])) * Math.PI) / 180)) / Math.PI) /
-        2,
+      (1 - Math.asinh(Math.tan((Math.max(-85.05112878, Math.min(85.05112878, p[1])) * Math.PI) / 180)) / Math.PI) / 2,
     ];
   const mapH = () => Math.max(250, (1000 * (M.clientHeight || 620)) / (M.clientWidth || 805)),
     ratio = () => mapH() / 1000,
@@ -4122,9 +6325,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
         height: 11,
         patternTransform: 'rotate(34)',
       });
-      pattern.append(
-        svgEl('rect', { width: 11, height: 11, fill: col, 'fill-opacity': id === 'done' ? 0.47 : 0.28 }),
-      );
+      pattern.append(svgEl('rect', { width: 11, height: 11, fill: col, 'fill-opacity': id === 'done' ? 0.47 : 0.28 }));
       pattern.append(
         id === 'done'
           ? svgEl('path', { d: 'M4 0V11', stroke: '#e1c2ff', 'stroke-width': 2 })
@@ -4297,8 +6498,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       a.target = '_blank';
       a.rel = 'noopener';
       a.textContent = '© OpenStreetMap contributors';
-      a.style.cssText =
-        'position:absolute;bottom:4px;right:5px;background:#fff;color:#123;padding:3px;font-size:11px';
+      a.style.cssText = 'position:absolute;bottom:4px;right:5px;background:#fff;color:#123;padding:3px;font-size:11px';
       M.append(a);
     }
     R('mapAOI').disabled = !candidate;
@@ -4429,21 +6629,23 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       const image = r,
         shape = aoiToRaster([feature.geometry.coordinates], 4326, image),
         box = shapeBounds(shape);
-      if (!aoiHasPixels(shape))
-        throw Error(tr('This box falls outside the source image.', 'กรอบอยู่นอกภาพต้นฉบับ'));
+      if (!aoiHasPixels(shape)) throw Error(tr('This box falls outside the source image.', 'กรอบอยู่นอกภาพต้นฉบับ'));
       scanBusy = true;
       R('drawAOI').disabled = true;
       try {
-        stats = await scanValid(image, box, shape, true, (v) => {
-          if (stamp === pendingQuery)
-            msg(tr('Checking valid pixels ', 'กำลังตรวจพิกเซล ') + Math.round(100 * v) + '%');
-        });
+        const result = await generateArea(
+          image,
+          box,
+          shape,
+          { sourceFilename: image.file.name, cropPixelWindow: box, cropMode: 'map-draft' },
+          (v) => {
+            if (stamp === pendingQuery)
+              msg(tr('Checking valid pixels ', 'กำลังตรวจพิกเซล ') + Math.round(100 * v) + '%');
+          },
+        );
         if (stamp !== pendingQuery || image !== r) return;
-        foot = makeFootprint(image, stats, {
-          sourceFilename: image.file.name,
-          cropPixelWindow: box,
-          cropMode: 'map-draft',
-        });
+        stats = result.stats;
+        foot = result.footprint;
       } finally {
         scanBusy = false;
         R('drawAOI').disabled = false;

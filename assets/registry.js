@@ -174,13 +174,12 @@
     if (window.google?.accounts?.oauth2) return Promise.resolve();
     return (
       sdkPromise ||
-      (sdkPromise = loadScript(
-        'https://accounts.google.com/gsi/client',
-        () => window.google?.accounts?.oauth2,
-      ).catch((e) => {
-        sdkPromise = null;
-        throw e;
-      }))
+      (sdkPromise = loadScript('https://accounts.google.com/gsi/client', () => window.google?.accounts?.oauth2).catch(
+        (e) => {
+          sdkPromise = null;
+          throw e;
+        },
+      ))
     );
   }
   function authMessage(code) {
@@ -255,10 +254,7 @@
       if (!window.google?.accounts?.oauth2) {
         lockDrive(true);
         authPending = true;
-        driveState(
-          'busy',
-          tr('Settings saved. Loading Google sign-in…', 'บันทึกค่าแล้ว กำลังโหลด Google Sign-in…'),
-        );
+        driveState('busy', tr('Settings saved. Loading Google sign-in…', 'บันทึกค่าแล้ว กำลังโหลด Google Sign-in…'));
         try {
           await preloadSDK();
         } catch (e) {
@@ -562,10 +558,7 @@
         ),
       );
       let [regName, arcName] = await Promise.all([verifyFolder(s.reg, 'Registry'), verifyFolder(s.arc, 'Archive')]);
-      driveState(
-        'busy',
-        tr('Folders verified. Reading registry and archive…', 'ตรวจโฟลเดอร์แล้ว กำลังอ่านข้อมูล…'),
-      );
+      driveState('busy', tr('Folders verified. Reading registry and archive…', 'ตรวจโฟลเดอร์แล้ว กำลังอ่านข้อมูล…'));
       let [files, assets] = await Promise.all([listFolder(s.reg), listFolder(s.arc)]),
         fresh = new Map(),
         errs = [],
@@ -760,6 +753,30 @@
   function inferName(name) {
     applyMetadata(cropMetadata(name, R('regJob').value, now()));
   }
+  R('footprintDialog').addEventListener('show-footprint', ({ detail }) => {
+    pendingQuery++;
+    newJob();
+    scan = detail.stats;
+    candidate = detail.footprint;
+    const p = detail.props;
+    applyMetadata(p);
+    R('regStatus').value = p.status;
+    R('regAsset').value = p.archiveAsset;
+    view = null;
+    go('registry');
+    renderRegistry();
+    msg(
+      detail.planning
+        ? tr(
+            'Planning bounds include NoData. Use a full scan to register.',
+            'กรอบด่วนรวม NoData ต้องสแกนเต็มภาพก่อนลงทะเบียน',
+          )
+        : tr(
+            'Valid footprint ready. Verify scene, acquisition UTC and job ID in Details.',
+            'ขอบเขตพร้อมแล้ว ตรวจรหัสฉาก เวลาถ่าย UTC และรหัสงานในรายละเอียด',
+          ),
+    );
+  });
   async function loadCandidate(src, box, mask, q = null) {
     const stage = ++pendingQuery;
     candidate = null;
@@ -767,12 +784,13 @@
     newJob();
     inferName(src.file.name);
     renderRegistry();
-    let result = await scanValid(src, box, mask, true, (v) =>
-      msg(tr('Scanning valid pixels: ', 'ตรวจพิกเซลที่มีข้อมูล: ') + Math.round(v * 100) + '%'),
-    );
+    const result = await generateArea(src, box, mask, { sourceFilename: src.file.name }, (v) => {
+      if (stage === pendingQuery)
+        msg(tr('Scanning valid pixels ', 'ตรวจพิกเซลที่มีข้อมูล ') + Math.round(v * 100) + '%');
+    });
     if (stage !== pendingQuery) return false;
-    scan = result;
-    candidate = makeFootprint(src, scan, { sourceFilename: src.file.name });
+    scan = result.stats;
+    candidate = result.footprint;
     quality = q;
     if (q) {
       R('regStatus').value = q.status === 'PASS' ? 'QC Passed' : q.status === 'FAIL' ? 'QC Failed' : 'Pending QC';
@@ -794,8 +812,10 @@
       box = coords(),
       kind = R('cropShape').value,
       mask = kind !== 'rect' && R('maskMode').value === 'mask' ? JSON.parse(JSON.stringify(shape)) : null,
-      key = JSON.stringify([box, mask]);
+      key = JSON.stringify([box, mask, src.noDataMode]);
     const say = (s) => (R('cropMsg').textContent = s);
+    const controller = typeof managedCropTask === 'function' ? managedCropTask() : null;
+    R('cropNoDataRule').disabled = true;
     try {
       exporting = true;
       R('cropGeo').disabled = R('cropMap').disabled = R('exportCrop').disabled = R('cropFile').disabled = true;
@@ -803,21 +823,26 @@
       R('cropProgress').value = 0;
       let cached = cropCache;
       if (!cached || cached.src !== src || cached.key !== key) {
-        say(tr('Scanning valid pixels (excluding explicit NoData)…', 'กำลังนับพิกเซลที่มีข้อมูล (ไม่รวม NoData)…'));
+        say(tr('Scanning original pixels…', 'กำลังนับพิกเซลที่มีข้อมูล (ไม่รวม NoData)…'));
         const job =
           'SR-' +
-          (globalThis.crypto?.randomUUID?.() ||
-            Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+          (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
         const metadata = {
           ...cropMetadata(src.file.name, job, now()),
           cropMode: mask ? 'mask' : 'bounds',
           cropPixelWindow: box,
         };
-        const stats = await scanValid(src, box, mask, true, (v) => {
+        const update = (v) => {
           R('cropProgress').value = v;
-          say(tr('Scanning valid pixels: ', 'ตรวจพิกเซลที่มีข้อมูล: ') + Math.round(v * 100) + '%');
-        });
-        cached = cropCache = { src, key, metadata, stats, footprint: makeFootprint(src, stats, metadata) };
+          say(tr('Scanning valid pixels ', 'ตรวจพิกเซลที่มีข้อมูล ') + Math.round(v * 100) + '%');
+        };
+        if (typeof generateArea === 'function') {
+          const { stats, footprint } = await generateArea(src, box, mask, metadata, update, controller?.signal);
+          cached = cropCache = { src, key, metadata, stats, footprint };
+        } else {
+          const stats = await scanValid(src, box, mask, true, update);
+          cached = cropCache = { src, key, metadata, stats, footprint: makeFootprint(src, stats, metadata) };
+        }
       }
       if (typeof recordInventory === 'function') recordInventory(src, box, mask, cached.stats.pixels);
       const info = num(cached.stats.pixels) + ' px · ' + num(cached.stats.areaKm2) + ' km²';
@@ -852,8 +877,10 @@
         );
       }
     } catch (e) {
-      say('⚠ ' + e.message);
+      say(e.name === 'AbortError' ? tr('Scan cancelled.', 'ยกเลิกแล้ว') : '⚠ ' + e.message);
     } finally {
+      if (controller) endCropTask();
+      R('cropNoDataRule').disabled = false;
       exporting = false;
       R('cropFile').disabled = false;
       R('cropProgress').hidden = true;
@@ -873,6 +900,11 @@
       if (!file) throw Error('Select assessed image row first');
       go('registry');
       let src = await openRaster(file);
+      src.noDataMode = row.settings.noDataMode || 'theos';
+      if (!src.im)
+        throw Error(
+          tr('Registration requires the georeferenced SR GeoTIFF.', 'ลงทะเบียนด้วย GeoTIFF ผลลัพธ์ SR ที่มีพิกัด'),
+        );
       try {
         let q = {
           status: row.status,
@@ -881,6 +913,7 @@
           thresholds: row.settings.thresholds,
           required: row.settings.required,
           method: row.method,
+          noDataRule: row.noDataRule,
           processedAt: now(),
         };
         if ((await loadCandidate(src, [0, 0, src.w, src.h], null, q)) === false) return;
@@ -1280,12 +1313,7 @@
     R('clearAOI').hidden = R('editJob').hidden = !active;
     R('regRemaining').hidden = !active;
     R('regRemaining').disabled = !canExport();
-    R('useRemaining').hidden = !(
-      canExport() &&
-      snapshot &&
-      snapshot.file === r?.file &&
-      overlap?.ratios[2] < 0.999999
-    );
+    R('useRemaining').hidden = !(canExport() && snapshot && snapshot.file === r?.file && overlap?.ratios[2] < 0.999999);
     R('printMap').hidden = !overlap || !active;
     R('regExisting').hidden = active && !focusId && !overlap?.hits.length;
     R('regExisting').disabled = !!(active && inFlight);
@@ -1343,9 +1371,7 @@
         el(
           'small',
           '',
-          tr('Inspecting ', 'กำลังดูงาน ') +
-            focusId +
-            tr(' · excluded from comparison', ' · เทียบกับงานอื่นเท่านั้น'),
+          tr('Inspecting ', 'กำลังดูงาน ') + focusId + tr(' · excluded from comparison', ' · เทียบกับงานอื่นเท่านั้น'),
         ),
       );
     let size = el('div', 'areatotal');
@@ -1356,12 +1382,7 @@
     title.append(size);
     if (!sourceConfirmed)
       box.append(
-        button(
-          tr('Confirm scene & time', 'ตรวจสอบและยืนยันข้อมูลฉาก'),
-          () => R('editJob').click(),
-          'verify',
-          'info',
-        ),
+        button(tr('Confirm scene & time', 'ตรวจสอบและยืนยันข้อมูลฉาก'), () => R('editJob').click(), 'verify', 'info'),
       );
     if (inFlight || calcError || !overlap) {
       box.append(
@@ -1403,11 +1424,7 @@
     let unknowns = unknown.length > 0 || localErrors;
     if (!isRecent() && remote.size)
       box.append(
-        el(
-          'p',
-          'warning',
-          tr('Stale data. Refresh to enable export.', 'ข้อมูลเดิมอาจล้าสมัย กรุณาอัปเดตก่อนส่งออก'),
-        ),
+        el('p', 'warning', tr('Stale data. Refresh to enable export.', 'ข้อมูลเดิมอาจล้าสมัย กรุณาอัปเดตก่อนส่งออก')),
       );
     if (unknown.length || localErrors)
       box.append(
@@ -2044,10 +2061,7 @@
       const current = () => alive() && !ctrl.signal.aborted;
       stage.parentElement?.querySelector('.previewHint')?.remove();
       stage.querySelector('.previewAction')?.remove();
-      setBadge(
-        explicit ? tr('Reading TIFF…', 'กำลังอ่าน TIFF…') : tr('Loading preview…', 'กำลังโหลดภาพ…'),
-        'loading',
-      );
+      setBadge(explicit ? tr('Reading TIFF…', 'กำลังอ่าน TIFF…') : tr('Loading preview…', 'กำลังโหลดภาพ…'), 'loading');
       if (explicit) {
         stage.append(
           button(
@@ -2280,9 +2294,7 @@
           .map((rec) => [rec, getAsset(rec)])
           .filter(([rec, a]) => {
             if (filter === 'strict')
-              return (
-                rec.props.status === 'QC Passed' && rec.props.qc?.passed === 3 && rec.props.qc?.status === 'PASS'
-              );
+              return rec.props.status === 'QC Passed' && rec.props.qc?.passed === 3 && rec.props.qc?.status === 'PASS';
             if (filter === 'unlinked') return ['missing', 'ambiguous', 'unlinked', 'waiting'].includes(a.state);
             if (filter === 'ready') return a.state === 'ready';
             return filter === 'all' || filter === rec.props.status;
@@ -2386,9 +2398,7 @@
       list.append(b);
     }
     if (matches.length > 80)
-      list.append(
-        el('p', '', tr('Showing 80. Narrow your search.', 'แสดง 80 รายการแรก ระบุชื่อเพิ่มเติมเพื่อค้นหา')),
-      );
+      list.append(el('p', '', tr('Showing 80. Narrow your search.', 'แสดง 80 รายการแรก ระบุชื่อเพิ่มเติมเพื่อค้นหา')));
     if (!matches.length) list.append(el('p', '', tr('No matching file.', 'ไม่พบไฟล์ที่ตรงกัน')));
   }
   R('pickFilter').oninput = () => {
@@ -2454,8 +2464,7 @@
     },
     world = (p) => [
       (p[0] + 180) / 360,
-      (1 - Math.asinh(Math.tan((Math.max(-85.05112878, Math.min(85.05112878, p[1])) * Math.PI) / 180)) / Math.PI) /
-        2,
+      (1 - Math.asinh(Math.tan((Math.max(-85.05112878, Math.min(85.05112878, p[1])) * Math.PI) / 180)) / Math.PI) / 2,
     ];
   const mapH = () => Math.max(250, (1000 * (M.clientHeight || 620)) / (M.clientWidth || 805)),
     ratio = () => mapH() / 1000,
@@ -2632,9 +2641,7 @@
         height: 11,
         patternTransform: 'rotate(34)',
       });
-      pattern.append(
-        svgEl('rect', { width: 11, height: 11, fill: col, 'fill-opacity': id === 'done' ? 0.47 : 0.28 }),
-      );
+      pattern.append(svgEl('rect', { width: 11, height: 11, fill: col, 'fill-opacity': id === 'done' ? 0.47 : 0.28 }));
       pattern.append(
         id === 'done'
           ? svgEl('path', { d: 'M4 0V11', stroke: '#e1c2ff', 'stroke-width': 2 })
@@ -2807,8 +2814,7 @@
       a.target = '_blank';
       a.rel = 'noopener';
       a.textContent = '© OpenStreetMap contributors';
-      a.style.cssText =
-        'position:absolute;bottom:4px;right:5px;background:#fff;color:#123;padding:3px;font-size:11px';
+      a.style.cssText = 'position:absolute;bottom:4px;right:5px;background:#fff;color:#123;padding:3px;font-size:11px';
       M.append(a);
     }
     R('mapAOI').disabled = !candidate;
@@ -2939,21 +2945,23 @@
       const image = r,
         shape = aoiToRaster([feature.geometry.coordinates], 4326, image),
         box = shapeBounds(shape);
-      if (!aoiHasPixels(shape))
-        throw Error(tr('This box falls outside the source image.', 'กรอบอยู่นอกภาพต้นฉบับ'));
+      if (!aoiHasPixels(shape)) throw Error(tr('This box falls outside the source image.', 'กรอบอยู่นอกภาพต้นฉบับ'));
       scanBusy = true;
       R('drawAOI').disabled = true;
       try {
-        stats = await scanValid(image, box, shape, true, (v) => {
-          if (stamp === pendingQuery)
-            msg(tr('Checking valid pixels ', 'กำลังตรวจพิกเซล ') + Math.round(100 * v) + '%');
-        });
+        const result = await generateArea(
+          image,
+          box,
+          shape,
+          { sourceFilename: image.file.name, cropPixelWindow: box, cropMode: 'map-draft' },
+          (v) => {
+            if (stamp === pendingQuery)
+              msg(tr('Checking valid pixels ', 'กำลังตรวจพิกเซล ') + Math.round(100 * v) + '%');
+          },
+        );
         if (stamp !== pendingQuery || image !== r) return;
-        foot = makeFootprint(image, stats, {
-          sourceFilename: image.file.name,
-          cropPixelWindow: box,
-          cropMode: 'map-draft',
-        });
+        stats = result.stats;
+        foot = result.footprint;
       } finally {
         scanBusy = false;
         R('drawAOI').disabled = false;

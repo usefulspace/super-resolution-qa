@@ -54,7 +54,7 @@ test('offline world map contains real Natural Earth country polygons and Thai re
 });
 test('Crop downloads exact valid footprint on page 1 and map reuses the same job without downloading again',async()=>{
  let f=fixture();await f.$('cropGeo').onclick();assert.equal(f.downloads.length,1);assert.ok(f.downloads[0][1].endsWith('.geojson'));assert.match(f.$('cropMsg').textContent,/4 px/);assert.equal(Object.keys(f.tabs).filter(x=>x.includes('data-tab="registry"')).length,0);
- let geo=JSON.parse(await f.downloads[0][0].text());assert.equal(geo.features.length,2);assert.equal(geo.features[0].properties.validPixels,4);assert.equal(geo.features[0].properties.validAreaKm2,24/1e6);assert.equal(geo.features[0].properties.metadataVerified,false);
+ let geo=JSON.parse(await f.downloads[0][0].text());assert.equal(geo.features.length,1);assert.equal(geo.features[0].geometry.coordinates.length,2);assert.equal(geo.features[0].properties.validPixels,4);assert.equal(geo.features[0].properties.validAreaKm2,24/1e6);assert.equal(geo.features[0].properties.metadataVerified,false);
  // Fake draw re-enables buttons after async crop, as main.js does in the real UI.
  f.$('cropGeo').disabled=false;await f.$('cropMap').onclick();assert.equal(f.downloads.length,1);assert.equal(f.$('regJob').value,geo.features[0].properties.jobId);assert.equal(f.$('mapAOI').disabled,false);assert.match(f.$('regSelected').textContent,/Valid pixels: 4/);
 });

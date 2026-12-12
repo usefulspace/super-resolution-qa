@@ -1,68 +1,323 @@
-import {read} from './raster.js';
-import {coverage} from './coverage.js';
-import {shapeContains} from './shapes.js';
-import {projectAOIPoint,supportedAOICRS} from './aoi.js';
-// Validity: all data bands finite and not explicit NoData, alpha > 0.
-// Zero without metadata remains valid. Count pixels once, independent of bands.
-export function validRule(r){
- const extras=Array.from(r.fd?.ExtraSamples||[]),alpha=extras.findIndex(x=>x===1||x===2),ai=alpha<0?-1:r.n-extras.length+alpha;
- const nd=r.im?.getGDALNoData?.();
- if(r.fd?.GDAL_NODATA!==undefined&&(nd===undefined||Number.isNaN(nd)&&!/nan/i.test(String(r.fd.GDAL_NODATA))))throw Error('Unrecognized NoData');
- return (a,i)=>{for(let j=0;j<r.n;j++){const v=a[i*r.n+j];if(!Number.isFinite(v)|| (j===ai?v<=0:nd!==null&&nd!==undefined&&v===nd))return false}return true};
-}
-export async function scanValid(r,box=[0,0,r.w,r.h],shape=null,collect=false,progress=()=>{},windows=[]){
- const [x,y,w,h]=box;if(![x,y,w,h].every(Number.isInteger)||x<0||y<0||w<1||h<1||x+w>r.w||y+h>r.h)throw Error('Invalid pixel window');
- if(r.hasInternalMask)throw Error('Internal TIFF mask not supported; export an explicit NoData or alpha mask first');
- const c=coverage(r),ok=validRule(r),bands=Array.from({length:r.n},(_,i)=>i),step=Math.max(1,Math.min(64,Math.floor(2e6/(w*r.n))));
- let pixels=0,evaluated=0,rects=[],active=new Map(),overflow=false;
- for(let row=0;row<h;row+=step){
- const hh=Math.min(step,h-row),a=r.bitmap?await bitmapValidity(r,x,y+row,w,hh):await read(r,x,y+row,w,hh,bands);
- for(let j=0;j<hh;j++){
- const yy=y+row+j,next=new Map();let start=-1;
- for(let k=0;k<=w;k++){
- const xx=x+k,v=k<w&&(!shape||shapeContains(shape,xx+.5,yy+.5))&&(r.bitmap?a[j*w+k]>0:ok(a,j*w+k));
- if(v){pixels++;if(windows.length&&windows.some(s=>xx>=s.x&&xx<s.x+s.w&&yy>=s.y&&yy<s.y+s.h))evaluated++;if(start<0)start=xx}
- else if(start>=0){if(collect&&!overflow){let key=start+','+xx,rec=active.get(key)||[start,yy,xx,yy];rec[3]=yy+1;next.set(key,rec);if(!active.has(key))rects.push(rec);if(rects.length>20000){overflow=true;rects=[];next.clear()}}start=-1}
- }active=next;
- }progress((row+hh)/h);if(collect)await new Promise(z=>setTimeout(z,0));
- }
- return {pixels,gridPixels:w*h,noDataPixels:w*h-pixels,areaKm2:c.pixelAreaM2==null?null:pixels*c.pixelAreaM2/1e6,pixelAreaM2:c.pixelAreaM2,crs:c.crs,evaluatedValidPixels:windows.length?evaluated:null,rects,overflow};
-}
-async function bitmapValidity(r,x,y,w,h){const c=new OffscreenCanvas(w,h),ctx=c.getContext('2d');ctx.drawImage(r.bitmap,x,y,w,h,0,0,w,h);let a=ctx.getImageData(0,0,w,h).data,o=new Uint8Array(w*h);for(let i=0;i<o.length;i++)o[i]=a[i*4+3];return o}
-export function pixelToLonLat(r,x,y){let f=r.fd||{},g=r.geo||{},code=g.ProjectedCSTypeGeoKey||g.GeographicTypeGeoKey;if(!supportedAOICRS(code))throw Error('Unsupported / missing CRS: WGS84, UTM WGS84 or Web Mercator required');let shift=g.GTRasterTypeGeoKey===2?.5:0;x-=shift;y-=shift;let t=f.ModelTransformation,s=f.ModelPixelScale,p=f.ModelTiepoint,xy;if(t?.length>=16)xy=[t[0]*x+t[1]*y+t[3],t[4]*x+t[5]*y+t[7]];else if(s?.length>=2&&p?.length>=6)xy=[p[3]+(x-p[0])*s[0],p[4]-(y-p[1])*s[1]];else throw Error('Missing affine georeferencing');return projectAOIPoint(xy,code,4326)}
+import { read } from './raster.js';
+import { coverage } from './coverage.js';
+import { shapeContains } from './shapes.js';
+import { validRule, validityPolicy } from './validity.js';
+import { projectAOIPoint, supportedAOICRS } from './aoi.js';
 
-// Give adjacent strips identical vertices before transforming them. Otherwise a long
-// projected edge can curve slightly differently from shorter edges on the next row.
-function stripBoundaries(rects) {
- const rows=new Map(),cols=new Map()
- function insert(map,k,x){
-  if(!map.has(k))map.set(k,new Set())
-  map.get(k).add(x)
- }
- for(const [x,y,X,Y] of rects)for(let h of [y,Y])for(let v of [x,X]){
-  insert(rows,h,v);insert(cols,v,h)
- }
- for(const table of [rows,cols])for(const [k,points] of table)table.set(k,[...points].sort((a,b)=>a-b))
- function inside(arr,lo,hi){
-  let i=0,r=arr.length
-  while(i<r){let j=(i+r)>>>1;if(arr[j]<=lo)i=j+1;else r=j}
-  let out=[]
-  while(i<arr.length&&arr[i]<hi)out.push(arr[i++])
-  return out
- }
- return ([x,y,X,Y])=>[
-  [x,y],...inside(cols.get(x),y,Y).map(v=>[x,v]),
-  [x,Y],...inside(rows.get(Y),x,X).map(u=>[u,Y]),
-  [X,Y],...inside(cols.get(X),y,Y).reverse().map(v=>[X,v]),
-  [X,y],...inside(rows.get(y),x,X).reverse().map(u=>[u,y]),[x,y]
- ]
+// Count original pixels once. Keep only maximal, vertically merged runs, never a full raster mask.
+const MAX_RUNS = 160000;
+export async function scanValid(
+  r,
+  box = [0, 0, r.w, r.h],
+  shape = null,
+  collect = false,
+  progress = () => {},
+  windows = [],
+) {
+  const [x, y, w, h] = box;
+  if (
+    ![x, y, w, h].every(Number.isInteger) ||
+    x < 0 ||
+    y < 0 ||
+    w < 1 ||
+    h < 1 ||
+    x + w > r.w ||
+    y + h > r.h ||
+    !Number.isSafeInteger(w * h)
+  )
+    throw Error('Invalid pixel window');
+  if (r.hasInternalMask) throw Error('Internal TIFF mask not supported. Convert to explicit NoData or alpha first.');
+  const c = coverage(r),
+    ok = validRule(r),
+    bands = Array.from({ length: r.n }, (_, i) => i);
+  if (w * r.n > 16 * 1024 * 1024) throw Error('One scanline exceeds the memory limit. Split into columns.');
+  const step = Math.max(1, Math.min(512, Math.floor((8 * 1024 ** 2) / (w * r.n))));
+  let pixels = 0,
+    selectedPixels = 0,
+    evaluated = 0,
+    rects = [],
+    active = new Map(),
+    overflow = false;
+  const circle = shape?.type === 'circle';
+  let lastYield = performance.now();
+  for (let row = 0; row < h; row += step) {
+    const hh = Math.min(step, h - row),
+      a = r.bitmap ? await bitmapValidity(r, x, y + row, w, hh) : await read(r, x, y + row, w, hh, bands);
+    if (a.length !== w * hh * (r.bitmap ? 1 : r.n)) throw Error('Incomplete TIFF window');
+    for (let j = 0; j < hh; j++) {
+      const yy = y + row + j,
+        next = collect && !overflow ? new Map() : null;
+      let start = -1;
+      for (let k = 0; k <= w; k++) {
+        const xx = x + k,
+          i = j * w + k;
+        const inside =
+          k < w &&
+          (!shape ||
+            (circle
+              ? (xx + 0.5 - shape.cx) ** 2 + (yy + 0.5 - shape.cy) ** 2 <= shape.radius ** 2
+              : shapeContains(shape, xx + 0.5, yy + 0.5)));
+        if (inside) selectedPixels++;
+        if (inside && (r.bitmap ? a[i] > 0 : ok(a, i))) {
+          pixels++;
+          if (windows.length && windows.some((s) => xx >= s.x && xx < s.x + s.w && yy >= s.y && yy < s.y + s.h))
+            evaluated++;
+          if (start < 0) start = xx;
+        } else if (start >= 0) {
+          if (collect && !overflow) {
+            let rect = active.get(start);
+            if (!rect || rect[2] !== xx) {
+              rect = [start, yy, xx, yy + 1];
+              rects.push(rect);
+            } else rect[3] = yy + 1;
+            next.set(start, rect);
+            if (rects.length > MAX_RUNS) {
+              overflow = true;
+              rects = [];
+              next.clear();
+            }
+          }
+          start = -1;
+        }
+      }
+      active = next;
+    }
+    progress((row + hh) / h);
+    if (collect && typeof document !== 'undefined' && performance.now() - lastYield > 50) {
+      await new Promise((z) => setTimeout(z, 0));
+      lastYield = performance.now();
+    }
+  }
+  return {
+    pixels,
+    gridPixels: w * h,
+    selectedPixels,
+    outsidePixels: w * h - selectedPixels,
+    noDataPixels: selectedPixels - pixels,
+    areaKm2: c.pixelAreaM2 == null ? null : (pixels * c.pixelAreaM2) / 1e6,
+    pixelAreaM2: c.pixelAreaM2,
+    crs: c.crs,
+    noDataRule: validityPolicy(r).rule,
+    evaluatedValidPixels: windows.length ? evaluated : null,
+    rects,
+    overflow,
+  };
 }
-export function makeFootprint(r,scan,props){
- if(scan.overflow)throw Error('Footprint exceeds 20,000 rectangles. Choose a smaller area or simplify in GIS. Pixel count is still exact.')
- if(!scan.rects.length)throw Error('No valid pixels')
- const boundary=stripBoundaries(scan.rects)
- const properties={...props,validPixels:scan.pixels,validAreaKm2:scan.areaKm2}
- return {type:'FeatureCollection',features:scan.rects.map(rect=>({
-  type:'Feature',properties,geometry:{type:'Polygon',coordinates:[boundary(rect).map(p=>pixelToLonLat(r,...p))]}
- }))}
+async function bitmapValidity(r, x, y, w, h) {
+  const c = new OffscreenCanvas(w, h),
+    ctx = c.getContext('2d');
+  ctx.drawImage(r.bitmap, x, y, w, h, 0, 0, w, h);
+  let a = ctx.getImageData(0, 0, w, h).data,
+    o = new Uint8Array(w * h);
+  for (let i = 0; i < o.length; i++) o[i] = a[i * 4 + 3];
+  return o;
+}
+export function pixelToLonLat(r, x, y) {
+  let f = r.fd || {},
+    g = r.geo || {},
+    code = g.ProjectedCSTypeGeoKey || g.GeographicTypeGeoKey;
+  if (!supportedAOICRS(code)) throw Error('Unsupported / missing CRS: WGS84, UTM WGS84 or Web Mercator required');
+  let shift = g.GTRasterTypeGeoKey === 2 ? 0.5 : 0;
+  x -= shift;
+  y -= shift;
+  let t = f.ModelTransformation,
+    s = f.ModelPixelScale,
+    p = f.ModelTiepoint,
+    xy;
+  if (t?.length >= 16) xy = [t[0] * x + t[1] * y + t[3], t[4] * x + t[5] * y + t[7]];
+  else if (s?.length >= 2 && p?.length >= 6) xy = [p[3] + (x - p[0]) * s[0], p[4] - (y - p[1]) * s[1]];
+  else throw Error('Missing affine georeferencing');
+  return projectAOIPoint(xy, code, 4326);
+}
+
+// Cancel common edges in the integer source grid before projection. This retains holes,
+// disconnected areas and diagonal contacts without lengthy repeated GeoJSON properties.
+function signedTwice(ring) {
+  const [x, y] = ring[0];
+  let v = 0;
+  for (let i = 1; i < ring.length; i++) {
+    const [a, b] = ring[i - 1],
+      [c, d] = ring[i];
+    v += (a - x) * (d - y) - (b - y) * (c - x);
+  }
+  return v;
+}
+function maskPolygons(rects, pixels) {
+  const adj = new Map();
+  let unit = 1;
+  for (const rect of rects) unit = Math.max(unit, rect[2] + 1);
+  const xy = (id) => [id % unit, Math.floor(id / unit)];
+  const connect = (a, b) => {
+    if (!adj.has(a)) adj.set(a, []);
+    adj.get(a).push(b);
+  };
+  for (let dim = 0; dim < 2; dim++) {
+    const lines = new Map();
+    function event(c, start, end, dir) {
+      if (!lines.has(c)) lines.set(c, []);
+      lines.get(c).push([start, dir], [end, -dir]);
+    }
+    for (const [x, y, X, Y] of rects) {
+      if (dim) {
+        event(x, y, Y, -1);
+        event(X, y, Y, 1);
+      } else {
+        event(y, x, X, 1);
+        event(Y, x, X, -1);
+      }
+    }
+    for (const [c, items] of lines) {
+      items.sort((u, v) => u[0] - v[0]);
+      let dir = 0,
+        prev = 0;
+      for (const [pos, change] of items) {
+        if (dir && pos !== prev) {
+          const a = dim ? prev * unit + c : c * unit + prev,
+            b = dim ? pos * unit + c : c * unit + pos;
+          if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || Math.abs(dir) !== 1)
+            throw Error('Invalid pixel boundary');
+          dir > 0 ? connect(a, b) : connect(b, a);
+        }
+        dir += change;
+        prev = pos;
+      }
+    }
+  }
+  const outer = [],
+    holes = [];
+  let sum = 0;
+  function emit(ids) {
+    const pts = ids.map(xy),
+      ring = pts.filter(([x, y], i) => {
+        const a = pts[(i + pts.length - 1) % pts.length],
+          b = pts[(i + 1) % pts.length];
+        return !((a[0] === x && b[0] === x) || (a[1] === y && b[1] === y));
+      });
+    ring.push(ring[0]);
+    const area = signedTwice(ring);
+    if (!area) throw Error('Invalid empty boundary');
+    sum += area;
+    if (area > 0) {
+      const box = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const [x, y] of ring) {
+        box[0] = Math.min(x, box[0]);
+        box[1] = Math.min(y, box[1]);
+        box[2] = Math.max(x, box[2]);
+        box[3] = Math.max(y, box[3]);
+      }
+      outer.push({ poly: [ring], area, box });
+    } else holes.push(ring);
+  }
+  // At a corner shared only at one point, turn right to keep 4-connected components separate.
+  // Split repeated vertices on the same walk to keep each linear ring simple.
+  for (const first of adj.keys()) {
+    while (adj.has(first)) {
+      let id = first,
+        previous = null;
+      const seen = new Map(),
+        path = [];
+      while (true) {
+        if (seen.has(id)) {
+          const loop = path.splice(seen.get(id));
+          emit(loop);
+          for (const p of loop) seen.delete(p);
+          if (!path.length) break;
+        }
+        const out = adj.get(id);
+        if (!out?.length) throw Error('Open pixel boundary');
+        seen.set(id, path.length);
+        path.push(id);
+        let n = 0;
+        if (out.length > 1 && previous !== null) {
+          const [x, y] = xy(id),
+            [a, b] = xy(previous),
+            [c, d] = xy(out[0]);
+          if ((x - a) * (d - y) - (y - b) * (c - x) < 0) n = 1;
+        }
+        previous = id;
+        id = out.splice(n, 1)[0];
+        if (!out.length) adj.delete(previous);
+      }
+    }
+  }
+  if (sum !== pixels * 2 || !outer.length)
+    throw Error('Pixel area check failed. No approximate footprint was exported.');
+  outer.sort((a, b) => a.area - b.area);
+  let work = 0;
+  for (const hole of holes) {
+    const [[x, y], [X, Y]] = hole;
+    const u = (x + X) / 2 + Math.sign(Y - y) * 0.25,
+      v = (y + Y) / 2 - Math.sign(X - x) * 0.25;
+    let assigned = false;
+    for (const { box, poly } of outer) {
+      if (++work > 50000000) throw Error('Complex mask. Split into smaller areas.');
+      if (u < box[0] || u > box[2] || v < box[1] || v > box[3]) continue;
+      const ring = poly[0];
+      let inside = false;
+      work += ring.length;
+      for (let i = 1; i < ring.length; i++) {
+        if (ring[i - 1][1] > v !== ring[i][1] > v && u < ring[i][0]) inside = !inside;
+      }
+      if (inside) {
+        poly.push(hole);
+        assigned = true;
+        break;
+      }
+    }
+    if (!assigned) throw Error('Unmatched interior NoData boundary');
+  }
+  return outer.map((o) => o.poly);
+}
+export function makeFootprint(r, scan, props = {}) {
+  if (scan.overflow)
+    throw Error('Complex footprint (>160,000 pixel runs). Split into smaller areas. Pixel counts remain exact.');
+  if (!scan.rects.length) throw Error('No valid pixels. Check NoData or choose another area.');
+  const grid = maskPolygons(scan.rects, scan.pixels);
+  let vertices = 0,
+    minLon = Infinity,
+    maxLon = -Infinity;
+  const polygons = grid.map((poly) =>
+    poly.map((ring, j) => {
+      const ll = [];
+      for (let i = 1; i < ring.length; i++) {
+        const [x, y] = ring[i - 1],
+          [X, Y] = ring[i];
+        const parts = Math.ceil(Math.max(Math.abs(X - x), Math.abs(Y - y)) / 256);
+        for (let k = 0; k < parts; k++) {
+          if (++vertices > 600000) throw Error('Footprint has over 600,000 vertices. Split into smaller areas.');
+          const p = pixelToLonLat(r, x + ((X - x) * k) / parts, y + ((Y - y) * k) / parts);
+          if (!p.every(Number.isFinite) || Math.abs(p[0]) > 180 || Math.abs(p[1]) > 90)
+            throw Error('Invalid longitude or latitude. Check CRS.');
+          minLon = Math.min(minLon, p[0]);
+          maxLon = Math.max(maxLon, p[0]);
+          ll.push(p.map((t) => +t.toFixed(11)));
+        }
+      }
+      ll.push(ll[0]);
+      const area = signedTwice(ll);
+      if (!area) throw Error('Degenerate projection. Check georeferencing.');
+      if (area > 0 !== (j === 0)) ll.reverse();
+      return ll;
+    }),
+  );
+  if (maxLon - minLon > 180) throw Error('Split the area at the antimeridian first.');
+  const geometry =
+    polygons.length === 1
+      ? { type: 'Polygon', coordinates: polygons[0] }
+      : { type: 'MultiPolygon', coordinates: polygons };
+  const properties = {
+    ...props,
+    gridPixels: scan.gridPixels,
+    selectedPixels: scan.selectedPixels,
+    noDataPixels: scan.noDataPixels,
+    outsidePixels: scan.outsidePixels,
+    noDataRule: scan.noDataRule,
+    validPixels: scan.pixels,
+    validAreaKm2: scan.areaKm2,
+    pixelAreaM2: scan.pixelAreaM2,
+    sourceEPSG: scan.crs,
+    footprintMethod: 'valid-pixel-edges',
+    pixelCountVerified: true,
+  };
+  return { type: 'FeatureCollection', features: [{ type: 'Feature', properties, geometry }] };
 }
