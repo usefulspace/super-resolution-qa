@@ -119,6 +119,7 @@
     if (remote.has(focusId)) resetSelection();
     stopScan();
     cache.clear();
+    previewCache.clear();
     index = tiffIndex([]);
     manualLinks.clear();
     releasePreviews();
@@ -647,6 +648,7 @@
       );
     } catch (e) {
       updated = null;
+      previewCache.clear();
       stopScan();
       problem(
         e.message +
@@ -1666,31 +1668,208 @@
     }
   }
 
-  // The catalog never fabricates an image. Render the actual footprint when a thumbnail is absent.
+  // Cache only the small rendered image in this tab. Discard it when the account changes.
   let observer,
     renderId = 0,
     urls = [],
     previewLoads = 0,
-    previewQueue = [];
+    previewQueue = [],
+    lightbox;
+  const previewCache = new Map(),
+    runs = new Set();
   function releasePreviews() {
     renderId++;
     observer?.disconnect();
+    observer = null;
     previewQueue = [];
-    for (let url of urls) URL.revokeObjectURL(url);
+    for (const active of runs) active.abort();
+    runs.clear();
+    if (lightbox?.open) lightbox.close();
+    for (const url of urls) URL.revokeObjectURL(url);
     urls = [];
   }
   function loadNext() {
-    while (previewLoads < 3 && previewQueue.length) {
+    while (previewLoads < 2 && previewQueue.length) {
       const task = previewQueue.shift();
       previewLoads++;
-      task()
-        .catch(() => {})
-        .finally(() => {
-          previewLoads--;
-          loadNext();
-        });
+      task().finally(() => {
+        previewLoads--;
+        loadNext();
+      });
     }
   }
+  function remember(key, value) {
+    previewCache.delete(key);
+    previewCache.set(key, value);
+    let bytes = 0;
+    for (const obj of previewCache.values()) bytes += obj.blob.size;
+    while (previewCache.size > 40 || bytes > 12 * 1024 ** 2) {
+      const first = previewCache.keys().next().value;
+      bytes -= previewCache.get(first).blob.size;
+      previewCache.delete(first);
+    }
+  }
+  const mib = (bytes) => (Math.ceil(bytes / 104857.6) / 10).toLocaleString('en-US') + ' MiB';
+  function previewKey(file, sidecar) {
+    return JSON.stringify([file, sidecar].map((f) => f && [f.id, f.name, f.version, f.modifiedTime, f.size]));
+  }
+  async function mediaForPreview(file, signal, range = null, long = false) {
+    if (!updated || !authenticated() || file.capabilities?.canDownload !== true || !/^[\w-]+$/.test(file.id))
+      throw Error('HTTP_403');
+    const opts = { Authorization: 'Bearer ' + token };
+    if (range) opts.Range = 'bytes=' + range[0] + '-' + (range[1] - 1);
+    const url = 'https://www.googleapis.com/drive/v3/files/' + file.id + '?alt=media&supportsAllDrives=true';
+    const timeout = AbortSignal.timeout(long ? 240000 : 30000);
+    const response = await fetch(url, {
+      headers: opts,
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: AbortSignal.any([signal, timeout]),
+    });
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {});
+      throw Error('HTTP_' + response.status);
+    }
+    return response;
+  }
+  function encodePreview(draw, width, height) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    draw(canvas.getContext('2d'));
+    return new Promise((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(Error('DECODE'))), 'image/jpeg', 0.9),
+    );
+  }
+  async function jpegForPreview(file, signal) {
+    const res = await mediaForPreview(file, signal);
+    const total = Number(res.headers.get('content-length')) || Number(file.size);
+    if (!Number.isSafeInteger(total) || total <= 0 || total > 5000000) {
+      res.body?.cancel().catch(() => {});
+      throw Error('SIZE');
+    }
+    const blob = await readPreviewBytes(res, 0, total, total, 5000000);
+    const header = new Uint8Array(await blob.slice(0, 8).arrayBuffer());
+    const type =
+      header[0] === 255 && header[1] === 216 && header[2] === 255
+        ? 'image/jpeg'
+        : header[0] === 137 && header[1] === 80 && header[2] === 78 && header[3] === 71
+          ? 'image/png'
+          : '';
+    if (!type) throw Error('DECODE');
+    const bitmap = await createImageBitmap(blob.slice(0, blob.size, type));
+    try {
+      const [w, h] = quicklookDimensions(bitmap.width, bitmap.height, 700);
+      const small = await encodePreview((ctx) => ctx.drawImage(bitmap, 0, 0, w, h), w, h);
+      return { kind: 'quicklook', blob: small };
+    } finally {
+      bitmap.close();
+    }
+  }
+  async function renderTiff(file, signal, explicit, progress) {
+    if (!window.CATALOG_WORKER_SOURCE) throw Error('BUILD');
+    const size = Number(file.size);
+    let remaining = explicit ? 1024 ** 3 : 6 * 1024 ** 2,
+      reads = 0;
+    if (!Number.isSafeInteger(size) || size < 16) throw Error('SIZE');
+    const url = URL.createObjectURL(new Blob([window.CATALOG_WORKER_SOURCE], { type: 'text/javascript' }));
+    let worker, cancel, timer;
+    try {
+      worker = new Worker(url);
+      const frame = await new Promise((resolve, reject) => {
+        cancel = () => reject(Error('ABORT'));
+        if (signal.aborted) return cancel();
+        signal.addEventListener('abort', cancel, { once: true });
+        timer = setTimeout(() => reject(Error('TIME')), explicit ? 270000 : 50000);
+        worker.onerror = () => reject(Error('WORKER'));
+        worker.onmessage = async ({ data }) => {
+          try {
+            if (signal.aborted) return cancel();
+            if (data.type === 'ready') return resolve(data);
+            if (data.type !== 'read') throw Error(data.message || 'DECODE');
+            const { start, end } = data;
+            if (
+              ![start, end].every(Number.isSafeInteger) ||
+              start < 0 ||
+              end <= start ||
+              end > size ||
+              end - start > remaining ||
+              ++reads > 12
+            )
+              throw Error('BUDGET');
+            const isRange = start !== 0 || end !== size;
+            const res = await mediaForPreview(file, signal, isRange ? [start, end] : null, explicit);
+            const blob = await readPreviewBytes(res, start, end, size, remaining, explicit ? progress : undefined);
+            remaining -= blob.size;
+            if (!signal.aborted) worker.postMessage({ type: 'bytes', blob });
+          } catch (err) {
+            reject(err);
+          }
+        };
+        worker.postMessage({ type: 'start', size, explicit });
+      });
+      signal.throwIfAborted();
+      const blob = await encodePreview(
+        (ctx) => ctx.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0),
+        frame.width,
+        frame.height,
+      );
+      return { kind: frame.kind, blob };
+    } finally {
+      clearTimeout(timer);
+      if (cancel) signal.removeEventListener('abort', cancel);
+      worker?.terminate();
+      URL.revokeObjectURL(url);
+    }
+  }
+  function seeImage(src, caption, name, value, saveName) {
+    if (!authenticated() || !updated) return;
+    const dlg = el('dialog', 'catalogLightbox');
+    lightbox = dlg;
+    const head = el('div', 'sheethead'),
+      close = button('×', () => dlg.close(), 'iconbtn');
+    close.setAttribute('aria-label', tr('Close', 'ปิด'));
+    head.append(el('strong', '', caption), close);
+    const pic = new Image();
+    pic.alt = name;
+    pic.src = src;
+    const foot = el('div', 'imageFoot');
+    foot.append(el('span', '', name));
+    if (value.kind !== 'detail' && saveName)
+      foot.append(
+        button(
+          tr('Save preview JPG', 'บันทึกภาพย่อ JPG'),
+          () => {
+            if (authenticated() && updated) download(value.blob, saveName + '.jpg');
+          },
+          'secondary',
+          'download',
+        ),
+      );
+    dlg.append(head, pic, foot);
+    if (value.kind === 'detail')
+      dlg.append(
+        el(
+          'p',
+          'muted',
+          tr(
+            'Central portion only. Use Full scene on the card to view the entire image.',
+            'ตัวอย่างเฉพาะส่วนกลาง กดดูเต็มฉากที่การ์ดเพื่อดูภาพทั้งหมด',
+          ),
+        ),
+      );
+    dlg.addEventListener(
+      'close',
+      () => {
+        dlg.remove();
+        if (lightbox === dlg) lightbox = null;
+      },
+      { once: true },
+    );
+    document.body.append(dlg);
+    dlg.showModal();
+  }
+
   function footprintGraphic(features) {
     const [x, y, X, Y] = scanBounds(features),
       w = X - x,
@@ -1732,44 +1911,206 @@
     );
     return svg;
   }
-  function previewFor(rec, file) {
-    let stage = el('div', 'thumb');
-    if (!rec) {
-      stage.innerHTML = ico('file', 36);
-      stage.append(el('small', '', 'GeoTIFF'));
+  function previewFor(rec, a) {
+    const file = a.file,
+      id = renderId,
+      stage = el('div', 'thumb'),
+      badge = el('small', 'previewBadge');
+    const name = file?.name || rec?.job || '';
+    const placeholder = rec ? footprintGraphic(rec.features) : el('span', 'tiffPlaceholder');
+    if (!rec) placeholder.innerHTML = ico('file', 36);
+    badge.setAttribute('role', 'status');
+    stage.append(placeholder, badge);
+    badge.textContent = rec ? 'AOI' : 'GeoTIFF';
+    if (!authenticated() || !updated || ['restricted', 'unknown', 'ambiguous'].includes(a.state)) {
+      badge.textContent +=
+        a.state === 'restricted'
+          ? tr(' · Restricted', ' · จำกัดสิทธิ์')
+          : a.state === 'ambiguous'
+            ? tr(' · Select file', ' · เลือกไฟล์')
+            : '';
       return stage;
     }
-    const thumb = archivePreview(rec, index, file),
-      id = renderId;
-    stage.append(footprintGraphic(rec.features), el('small', '', 'AOI'));
-    if (thumb && authenticated()) {
-      stage.loadThumb = () => {
-        previewQueue.push(async () => {
-          if (id !== renderId) return;
-          const res = await driveGet('files/' + thumb.id, { alt: 'media', supportsAllDrives: 'true' });
-          const b = await res.blob();
-          if (
-            id !== renderId ||
-            !stage.isConnected ||
-            !['image/png', 'image/jpeg'].includes(b.type) ||
-            b.size > 5000000
-          )
-            return;
-          const url = URL.createObjectURL(b),
-            img = new Image();
-          urls.push(url);
-          img.alt = thumb.name;
-          img.src = url;
-          await img.decode();
-          if (id === renderId) stage.replaceChildren(img, el('small', '', 'Quicklook'));
-        });
-        loadNext();
-      };
-      if (observer) observer.observe(stage);
-      else stage.loadThumb();
+    const thumb = archivePreview(
+      rec,
+      index,
+      file,
+      rec && manualLinks.has(rec.job) && !!(rec.props.archiveAsset || rec.props.archiveFileId),
+    );
+    if (!thumb && (!file || a.state !== 'ready')) {
+      badge.textContent += tr(' · No linked preview', ' · ยังไม่มีภาพย่อ');
+      return stage;
     }
+    const stamp = previewKey(file, thumb),
+      size = Number(file?.size),
+      large = size > 6 * 1024 ** 2;
+    const mayLoad = large && size <= 1024 ** 3;
+    const alive = () => id === renderId && stage.isConnected && authenticated() && updated;
+    const saveName =
+      file && index.stems.get(file.name.replace(/\.tiff?$/i, ''))?.length === 1
+        ? file.name.replace(/\.tiff?$/i, '')
+        : rec?.job;
+    let run, last;
+    const caption = (k) =>
+      ({
+        quicklook: tr('Quicklook', 'ภาพย่อ'),
+        tiff: tr('Full scene', 'เต็มฉาก'),
+        overview: tr('Full scene', 'เต็มฉาก'),
+        detail: tr('Center detail', 'เฉพาะกลางภาพ'),
+      })[k];
+    function setBadge(message, state) {
+      badge.textContent = message;
+      stage.dataset.preview = state;
+      badge.title = message;
+    }
+    function addFullButton() {
+      if (!mayLoad) return;
+      const label = tr('Full scene', 'ดูเต็มฉาก') + ' · ' + mib(size);
+      const action = button(label, () => start(true), 'previewAction');
+      action.title =
+        tr('Read the full TIFF to build a preview', 'อ่านไฟล์ TIFF ทั้งหมดเพื่อสร้างภาพย่อ') + ' · ' + mib(size);
+      stage.append(action);
+    }
+    async function show(value) {
+      if (!alive()) return;
+      const url = URL.createObjectURL(value.blob),
+        img = new Image();
+      urls.push(url);
+      img.alt = name;
+      img.src = url;
+      await img.decode();
+      if (!alive()) return;
+      const view = el('button', 'previewOpen');
+      view.setAttribute('aria-label', tr('Enlarge preview of ', 'ขยายภาพตัวอย่าง ') + name);
+      view.title = tr('Enlarge preview', 'ขยายภาพตัวอย่าง');
+      view.append(img);
+      view.onclick = () => seeImage(url, caption(value.kind), name, value, saveName);
+      stage.replaceChildren(view, badge);
+      setBadge(caption(value.kind), value.kind);
+      if (value.kind === 'detail') addFullButton();
+      last = value;
+    }
+    function failed(err, explicit) {
+      if (!alive()) return;
+      const code = err.message || '';
+      const denied = ['HTTP_401', 'HTTP_403', 'HTTP_404'].includes(code);
+      const message =
+        code === 'HTTP_401'
+          ? tr('Reconnect Drive', 'เชื่อมต่อ Drive ใหม่')
+          : code === 'HTTP_403'
+            ? tr('Access denied', 'ไม่มีสิทธิ์อ่านไฟล์')
+            : code === 'HTTP_404'
+              ? tr('File not found', 'ไม่พบไฟล์')
+              : code === 'HTTP_429'
+                ? tr('Drive busy · try later', 'Drive ไม่ว่าง ลองใหม่ภายหลัง')
+                : code === 'NODATA'
+                  ? tr('No data in sample', 'ตัวอย่างไม่มีข้อมูล')
+                  : ['RANGE', 'BUDGET'].includes(code)
+                    ? mayLoad
+                      ? tr('Full read needed', 'ต้องอ่านทั้งไฟล์')
+                      : tr('Add a quicklook', 'เพิ่มภาพย่อ JPG')
+                    : code === 'BUILD'
+                      ? tr('Refresh the page', 'โหลดหน้าเว็บใหม่')
+                      : ['LAYOUT', 'BLOCK', 'LIMIT'].includes(code) || code.includes('Unsupported')
+                        ? tr('TIFF format needs a JPG', 'TIFF รูปแบบนี้ต้องใช้ JPG')
+                        : tr('Preview unavailable', 'เปิดภาพย่อไม่ได้');
+      if (!last) stage.replaceChildren(placeholder, badge);
+      else {
+        stage.querySelector('.previewAction')?.remove();
+      }
+      setBadge(last ? caption(last.kind) + ' · ' + tr('Load failed', 'โหลดไม่สำเร็จ') : message, 'error');
+      if (file && !denied) {
+        if (mayLoad && !explicit && !['LAYOUT', 'BLOCK', 'HTTP_429', 'BUILD'].includes(code)) addFullButton();
+        else {
+          const retry = button(tr('Retry', 'ลองใหม่'), () => start(false), 'previewAction');
+          stage.append(retry);
+        }
+        const note = el(
+          'div',
+          'previewHint',
+          tr('For a quicklook, add ', 'เพิ่มภาพย่อชื่อ ') +
+            (saveName || rec?.job || 'preview') +
+            '.jpg' +
+            tr(' to Archive and refresh.', ' ใน Archive แล้วอัปเดต'),
+        );
+        if (!last && stage.isConnected && !stage.parentElement.querySelector('.previewHint')) stage.after(note);
+      }
+    }
+    function start(explicit = false) {
+      if (id !== renderId || run) return;
+      const ctrl = new AbortController();
+      runs.add(ctrl);
+      run = ctrl;
+      const current = () => alive() && !ctrl.signal.aborted;
+      stage.parentElement?.querySelector('.previewHint')?.remove();
+      stage.querySelector('.previewAction')?.remove();
+      setBadge(
+        explicit ? tr('Reading TIFF…', 'กำลังอ่าน TIFF…') : tr('Loading preview…', 'กำลังโหลดภาพ…'),
+        'loading',
+      );
+      if (explicit) {
+        stage.append(
+          button(
+            tr('Cancel', 'ยกเลิก'),
+            () => {
+              ctrl.abort();
+              runs.delete(ctrl);
+              run = null;
+              if (last) show(last).catch(() => {});
+              else failed(Error('RANGE'), false);
+            },
+            'previewAction',
+          ),
+        );
+      }
+      const task = async () => {
+        try {
+          if (!current()) return;
+          let value = explicit ? null : previewCache.get(stamp);
+          if (!value && !explicit && thumb) {
+            try {
+              value = await jpegForPreview(thumb, ctrl.signal);
+            } catch (e) {
+              if (!file || ['HTTP_401', 'HTTP_429'].includes(e.message)) throw e;
+            }
+          }
+          if (!current()) return;
+          if (!value && file && a.state === 'ready') {
+            value = await renderTiff(file, ctrl.signal, explicit, (ratio) => {
+              if (current())
+                setBadge(
+                  ratio === 1
+                    ? tr('Decoding…', 'กำลังสร้างภาพ…')
+                    : tr('Reading ', 'กำลังอ่าน ') + Math.round(ratio * 100) + '%',
+                  'loading',
+                );
+            });
+          }
+          if (!current()) return;
+          if (!value) throw Error('EMPTY');
+          remember(stamp, value);
+          await show(value);
+        } catch (error) {
+          if (current()) failed(error, explicit);
+        } finally {
+          if (run === ctrl) run = null;
+          runs.delete(ctrl);
+          ctrl.abort();
+        }
+      };
+      if (explicit) previewQueue.unshift(task);
+      else previewQueue.push(task);
+      loadNext();
+    }
+    stage.loadThumb = () => start();
+    if (observer) observer.observe(stage);
+    else
+      Promise.resolve().then(() => {
+        if (alive()) start();
+      });
     return stage;
   }
+
   function resetCatalog() {
     restrictJobs = null;
     catLimit = 24;
@@ -1833,7 +2174,7 @@
       data = el('div', 'prodData'),
       actions = el('div', 'prodActions'),
       head = el('div', 'between');
-    card.append(previewFor(rec, a.file), data, actions);
+    card.append(previewFor(rec, a), data, actions);
     if (rec) {
       let status = el(
         'span',
@@ -1896,7 +2237,8 @@
     sessionBar();
     if (window.IntersectionObserver)
       observer = new IntersectionObserver(
-        (entries) => {
+        (entries, watcher) => {
+          if (watcher !== observer) return;
           for (let v of entries)
             if (v.isIntersecting) {
               observer.unobserve(v.target);

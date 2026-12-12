@@ -1,10 +1,14 @@
-# THEOS SR 5.0.0 • Release checks
+# THEOS SR 5.0.2 • Release checks
 
 12 December 2026
 
+## Default language in 5.0.2
+
+Both the normal site and the standalone build opened in English in Chromium with the browser locale set to th-TH. Tested a clean launch, a stored Thai preference, a new tab, a reload, disabled local storage, switching EN and TH across tabs in the portal, and opening the English manual. The separate report language stayed unchanged on UI language changes. A previously selected light theme was preserved.
+
 ## Automated suite
 
-Run `python build_static.py`, `python build_single.py`, `node --check assets/app.js` and `node --test tests/*.test.js` from the project root. The release run passed 53 tests, with zero skipped, failed, or cancelled (42 existing regression checks and 11 new workflow checks).
+Run `python build_static.py`, `python build_single.py`, `node --check assets/app.js` and `node --test tests/*.test.js` from the project root. The release run passed 59 tests, with zero skipped, failed, or cancelled (42 existing regression checks plus 11 workflow and 6 catalog checks).
 
 The checks cover AOI parsing and projection, crop and mask round-trips, TIFF sample depth, NoData, georeferencing, pixel counts, native zoom selection, report output, optional quicklooks, metric rules and trained models, settings, offline map data, registry caching, polygon operations and archive link handling.
 
@@ -21,6 +25,14 @@ Chromium was used to open the packaged HTML directly and to exercise a simulated
 | Compare and crop | Verified native-source display at 4800% in the synthetic example. Saved a split PNG, an individual JPEG, a converted 8-bit crop and a circular valid footprint. |
 | Layout and help | Checked the main views at desktop width and 390 CSS pixels. Opened the built-in manual and switched it from Thai to English. Offline path used no HTTP requests. |
 | Simulated Drive | Verified mock sign-in, ordinary refresh, cache reuse, changed records, duplicate names, manual linking, restricted download, direct Archive browsing, failed refresh with HTTP 403 and disconnect. |
+
+## Catalog preview checks in 5.0.1
+
+- A controlled Drive fixture displayed all four Reserved cards after selecting a fourth TIFF via Link file. The cases included a TIFF without a sidecar, a large TIFF, a JPEG returned as application/octet-stream and a broken JPEG followed by a successful TIFF read.
+- A virtual 10,000 × 10,000, RGB 16-bit TIFF without overviews required two partial reads within the 6 MiB automatic TIFF budget. A separate TIFF with a reduced-resolution image returned a full-scene preview.
+- Confirmed the explicit full-scene action on a 9.7 MiB synthetic TIFF, enlarged display, saving an actual small JPG, cached redraws and clearing results on disconnect.
+- The raw Archive browser handled a restricted item, a simulated HTTP 403 and a server ignoring Range. The restricted item sent no content requests. The requester did not accept a full-body HTTP 200 in response to a partial read.
+- These tests exercised a simulated HTTPS origin and mock Google API using isolated local data. No live account or customer image was used.
 
 ## Operational checks still required
 

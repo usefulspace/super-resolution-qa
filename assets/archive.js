@@ -81,23 +81,95 @@ export function resolveAsset(rec, index, manual = '') {
     choices,
   };
 }
-export function archivePreview(rec, index, file) {
+export function archivePreview(rec, index, file, relink = false) {
+  if (file && file.capabilities?.canDownload !== true) return null;
   const stem = file?.name.replace(/\.tiff?$/i, '');
-  const ids = [rec.props.jobId, rec.props.productId, index.stems.get(stem)?.length === 1 ? stem : null].filter(
-    (id) => id && id !== rec.props.sceneId,
-  );
-  for (const id of ids) {
-    const a = index.thumbs.get(id);
-    if (
-      a?.length === 1 &&
-      a[0].capabilities?.canDownload === true &&
-      Number(a[0].size) > 0 &&
-      Number(a[0].size) <= 5000000
-    )
-      return a[0];
+  const unique = stem && index.stems.get(stem)?.length === 1;
+  const keys = [];
+  if (unique) keys.push(stem, file.name);
+  // Never reuse an unrelated job thumbnail after the operator changed the file.
+  if (rec && !relink)
+    for (const k of [rec.props.jobId, rec.props.productId]) {
+      if (k && k !== rec.props.sceneId && (!file || !index.stems.has(k) || (k === stem && unique))) keys.push(k);
+    }
+  for (const k of new Set(keys)) {
+    for (const suffix of ['', '_quicklook', '_preview', '_thumb', '.quicklook']) {
+      const a = index.thumbs.get(k + suffix);
+      if (!a?.length) continue;
+      if (
+        a.length === 1 &&
+        a[0].capabilities?.canDownload === true &&
+        Number(a[0].size) > 0 &&
+        Number(a[0].size) <= 5000000
+      )
+        return a[0];
+      // A duplicate filename never decides which scene to display.
+      break;
+    }
   }
   return null;
 }
+// Do not consume a full-size file if the host ignores a bounded Range request.
+// Drive's CORS configuration may hide Content-Range, so verify the response length too.
+export async function readPreviewBytes(res, start, end, total, limit, progress = () => {}) {
+  const cancel = () => {
+    try {
+      res.body?.cancel()?.catch(() => {});
+    } catch {}
+  };
+  const fail = (code) => {
+    cancel();
+    throw Error(code);
+  };
+  if (!res.ok) fail('HTTP_' + res.status);
+  const partial = start !== 0 || end !== total;
+  if (partial && res.status !== 206) fail('RANGE');
+  const expected = end - start;
+  if (!Number.isSafeInteger(expected) || expected < 1 || expected > limit || start < 0 || end > total)
+    fail('BOUNDS');
+  const contentRange = res.headers.get('content-range');
+  if (contentRange && contentRange.toLowerCase() !== 'bytes ' + start + '-' + (end - 1) + '/' + total)
+    fail('RANGE');
+  const size = res.headers.get('content-length');
+  if (size !== null && Number(size) !== expected) fail('TRUNCATED');
+  if (!res.body) fail('TRUNCATED');
+  const reader = res.body.getReader();
+  let used = 0,
+    parts = [],
+    pending = [],
+    chunkLength = 0,
+    lastUpdate = 0;
+  // Form intermediate Blobs instead of concatenating a huge TIFF in the JS heap.
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      used += value.length;
+      if (used > expected) {
+        await reader.cancel();
+        throw Error('BOUNDS');
+      }
+      pending.push(value);
+      chunkLength += value.length;
+      if (chunkLength >= 2 * 1024 ** 2) {
+        parts.push(new Blob(pending));
+        pending = [];
+        chunkLength = 0;
+      }
+      if (Date.now() - lastUpdate > 150) {
+        progress(used / expected);
+        lastUpdate = Date.now();
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (used !== expected) throw Error('TRUNCATED');
+  if (pending.length) parts.push(new Blob(pending));
+  progress(1);
+  return new Blob(parts);
+}
+
 export function archivePortalUrl(file, download = false) {
   if (!file || !/^[a-zA-Z0-9_-]+$/.test(file.id)) return '';
   const raw = download ? file.webContentLink : file.webViewLink;

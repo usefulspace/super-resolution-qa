@@ -1,57 +1,394 @@
 'use strict';
 // Native TIFF reader: classic/BigTIFF, tiled/stripped, unsigned/signed 8/16-bit,
 // LZW (TIFF early change), none, Deflate, horizontal predictor. Local Blob reads.
-const TYPES={1:1,2:1,3:2,4:4,5:8,6:1,7:1,8:2,9:4,10:8,11:4,12:8,13:4,16:8,17:8,18:8};
-const NAMES={254:'NewSubfileType',256:'ImageWidth',257:'ImageLength',258:'BitsPerSample',259:'Compression',262:'PhotometricInterpretation',273:'StripOffsets',277:'SamplesPerPixel',278:'RowsPerStrip',279:'StripByteCounts',284:'PlanarConfiguration',317:'Predictor',322:'TileWidth',323:'TileLength',324:'TileOffsets',325:'TileByteCounts',338:'ExtraSamples',339:'SampleFormat',33550:'ModelPixelScale',33922:'ModelTiepoint',34264:'ModelTransformation',34735:'GeoKeyDirectory',34736:'GeoDoubleParams',34737:'GeoAsciiParams',42113:'GDAL_NODATA'};
-const ARR=new Set([258,273,279,324,325,338,339,33550,33922,34264,34735,34736]);
-function lzw(input,expected){
- let pos=0,bits=9,next=258,prev=-1,out=new Uint8Array(expected),oi=0,prefix=new Int16Array(4096),suffix=new Uint8Array(4096),stack=new Uint8Array(4097);
- function code(){if(pos+bits>input.length*8)return -1;let c=0;for(let i=0;i<bits;i++,pos++)c=(c<<1)|((input[pos>>3]>>(7-(pos&7)))&1);return c}
- function emit(c){let n=0;while(c>=258){if(c>=next||n>=4096)throw Error('Invalid LZW chain');stack[n++]=suffix[c];c=prefix[c]}if(c>255||c<0)throw Error('Invalid LZW literal');stack[n++]=c;let first=c;while(n){if(oi>=out.length)throw Error('LZW block too long');out[oi++]=stack[--n]}return first}
- while(oi<expected){let c=code();if(c<0||c===257)break;if(c===256){bits=9;next=258;prev=-1;continue}let first;if(c===next&&prev>=0){first=emit(prev);if(oi>=expected)throw Error('LZW special code overflow');out[oi++]=first}else first=emit(c);
- if(prev>=0&&next<4096){prefix[next]=prev;suffix[next]=first;next++;if(next===(1<<bits)-1&&bits<12)bits++}prev=c}
- if(oi!==expected)throw Error('Incomplete LZW decoded block ('+oi+'/'+expected+')');return out
+const TYPES = {
+  1: 1,
+  2: 1,
+  3: 2,
+  4: 4,
+  5: 8,
+  6: 1,
+  7: 1,
+  8: 2,
+  9: 4,
+  10: 8,
+  11: 4,
+  12: 8,
+  13: 4,
+  16: 8,
+  17: 8,
+  18: 8,
+};
+const NAMES = {
+  254: 'NewSubfileType',
+  256: 'ImageWidth',
+  257: 'ImageLength',
+  258: 'BitsPerSample',
+  259: 'Compression',
+  262: 'PhotometricInterpretation',
+  273: 'StripOffsets',
+  277: 'SamplesPerPixel',
+  278: 'RowsPerStrip',
+  279: 'StripByteCounts',
+  284: 'PlanarConfiguration',
+  317: 'Predictor',
+  322: 'TileWidth',
+  323: 'TileLength',
+  324: 'TileOffsets',
+  325: 'TileByteCounts',
+  338: 'ExtraSamples',
+  339: 'SampleFormat',
+  33550: 'ModelPixelScale',
+  33922: 'ModelTiepoint',
+  34264: 'ModelTransformation',
+  34735: 'GeoKeyDirectory',
+  34736: 'GeoDoubleParams',
+  34737: 'GeoAsciiParams',
+  42113: 'GDAL_NODATA',
+};
+const ARR = new Set([258, 273, 279, 324, 325, 338, 339, 33550, 33922, 34264, 34735, 34736]);
+function lzw(input, expected) {
+  let pos = 0,
+    bits = 9,
+    next = 258,
+    prev = -1,
+    out = new Uint8Array(expected),
+    oi = 0,
+    prefix = new Int16Array(4096),
+    suffix = new Uint8Array(4096),
+    stack = new Uint8Array(4097);
+  function code() {
+    if (pos + bits > input.length * 8) return -1;
+    let c = 0;
+    for (let i = 0; i < bits; i++, pos++) c = (c << 1) | ((input[pos >> 3] >> (7 - (pos & 7))) & 1);
+    return c;
+  }
+  function emit(c) {
+    let n = 0;
+    while (c >= 258) {
+      if (c >= next || n >= 4096) throw Error('Invalid LZW chain');
+      stack[n++] = suffix[c];
+      c = prefix[c];
+    }
+    if (c > 255 || c < 0) throw Error('Invalid LZW literal');
+    stack[n++] = c;
+    let first = c;
+    while (n) {
+      if (oi >= out.length) throw Error('LZW block too long');
+      out[oi++] = stack[--n];
+    }
+    return first;
+  }
+  while (oi < expected) {
+    let c = code();
+    if (c < 0 || c === 257) break;
+    if (c === 256) {
+      bits = 9;
+      next = 258;
+      prev = -1;
+      continue;
+    }
+    let first;
+    if (c === next && prev >= 0) {
+      first = emit(prev);
+      if (oi >= expected) throw Error('LZW special code overflow');
+      out[oi++] = first;
+    } else first = emit(c);
+    if (prev >= 0 && next < 4096) {
+      prefix[next] = prev;
+      suffix[next] = first;
+      next++;
+      if (next === (1 << bits) - 1 && bits < 12) bits++;
+    }
+    prev = c;
+  }
+  if (oi !== expected) throw Error('Incomplete LZW decoded block (' + oi + '/' + expected + ')');
+  return out;
 }
-async function fromBlob(blob){
- async function buf(off,n){if(!Number.isSafeInteger(off)||off<0||off+n>blob.size)throw Error('TIFF offset outside file');return new DataView(await blob.slice(off,off+n).arrayBuffer())}
- let h=await buf(0,16),le=h.getUint8(0)===73&&h.getUint8(1)===73,be=h.getUint8(0)===77&&h.getUint8(1)===77;if(!le&&!be)throw Error('Invalid TIFF byte order');
- let magic=h.getUint16(2,le),big=magic===43;if(magic!==42&&!big)throw Error('Invalid TIFF magic');
- if(big&&(h.getUint16(4,le)!==8||h.getUint16(6,le)!==0))throw Error('Unsupported BigTIFF offset size');
- const u64=(v,p)=>{let n=Number(v.getBigUint64(p,le));if(!Number.isSafeInteger(n))throw Error('TIFF offset exceeds JS safe integer');return n};
- const offset=(v,p)=>big?u64(v,p):v.getUint32(p,le);
- let ifd=offset(h,big?8:4),images=[],seen=new Set();
- while(ifd&&images.length<64){if(seen.has(ifd))throw Error('Circular TIFF IFD');seen.add(ifd);let count=big?u64(await buf(ifd,8),0):(await buf(ifd,2)).getUint16(0,le);if(count>4096)throw Error('Too many TIFF tags');
- let countBytes=big?8:2,entryBytes=big?20:12,inline=big?8:4,table=await buf(ifd+countBytes,count*entryBytes+inline),fd={};
- for(let i=0;i<count;i++){let p=i*entryBytes,tag=table.getUint16(p,le),type=table.getUint16(p+2,le),c=big?u64(table,p+4):table.getUint32(p+4,le);if(!NAMES[tag]||!TYPES[type])continue;let size=c*TYPES[type],vp=p+(big?12:8);if(size>64*1024**2)throw Error('Excessive TIFF tag');let v,at;if(size<=inline){v=table;at=vp}else{v=await buf(offset(table,vp),size);at=0}
- let values=[];for(let j=0;j<c;j++){let k=at+j*TYPES[type],n;
- switch(type){case 1:case 2:case 7:n=v.getUint8(k);break;case 3:n=v.getUint16(k,le);break;case 4:case 13:n=v.getUint32(k,le);break;case 6:n=v.getInt8(k);break;case 8:n=v.getInt16(k,le);break;case 9:n=v.getInt32(k,le);break;case 11:n=v.getFloat32(k,le);break;case 12:n=v.getFloat64(k,le);break;case 16:case 18:n=u64(v,k);break;case 17:n=Number(v.getBigInt64(k,le));break;case 5:n=v.getUint32(k,le)/v.getUint32(k+4,le);break;case 10:n=v.getInt32(k,le)/v.getInt32(k+4,le);break;default:continue}values.push(n)}
- fd[NAMES[tag]]=type===2?new TextDecoder().decode(Uint8Array.from(values)):ARR.has(tag)?values:values[0]}
- images.push(makeImage(fd));ifd=offset(table,count*entryBytes)}
- function makeImage(fd){
- let w=fd.ImageWidth,h=fd.ImageLength,n=fd.SamplesPerPixel||1,bits=fd.BitsPerSample||[1],fmt=fd.SampleFormat||[1],b=bits[0]/8;
- let tiled=!!fd.TileOffsets,tw=tiled?fd.TileWidth:w,th=tiled?fd.TileLength:Math.min(fd.RowsPerStrip||h,h),offsets=tiled?fd.TileOffsets:fd.StripOffsets,counts=tiled?fd.TileByteCounts:fd.StripByteCounts,planar=fd.PlanarConfiguration||1,nx=Math.ceil(w/tw),ny=Math.ceil(h/th),geo={};
- let gd=fd.GeoKeyDirectory||[],map={1024:'GTModelTypeGeoKey',1025:'GTRasterTypeGeoKey',2048:'GeographicTypeGeoKey',3072:'ProjectedCSTypeGeoKey',3076:'ProjLinearUnitsGeoKey'};
- for(let i=4;i+3<gd.length;i+=4)if(map[gd[i]]&&gd[i+1]===0)geo[map[gd[i]]]=gd[i+3];
- let cache=new Map();
- async function tile(tx,ty,band){let idx=ty*nx+tx+(planar===2?band*nx*ny:0);if(cache.has(idx))return cache.get(idx);let bh=tiled?th:Math.min(th,h-ty*th),c=planar===2?1:n,expected=tw*bh*c*b;
- if(expected>256*1024**2)throw Error('TIFF strip/tile exceeds browser safety limit');let bytes=new Uint8Array(await blob.slice(offsets[idx],offsets[idx]+counts[idx]).arrayBuffer()),compression=fd.Compression||1;
- if(compression===5)bytes=lzw(bytes,expected);else if(compression===8||compression===32946){bytes=new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer())}else if(compression===32773){let out=new Uint8Array(expected),i=0,j=0;while(i<bytes.length&&j<expected){let k=(bytes[i++]<<24)>>24;if(k>=0){let n=k+1;if(i+n>bytes.length||j+n>expected)throw Error('Invalid PackBits');out.set(bytes.subarray(i,i+n),j);i+=n;j+=n}else if(k!==-128){let n=1-k;if(i>=bytes.length||j+n>expected)throw Error('Invalid PackBits');out.fill(bytes[i++],j,j+n);j+=n}}if(j!==expected)throw Error('Incomplete PackBits');bytes=out}else if(compression!==1)throw Error('Unsupported TIFF compression '+compression);if(bytes.length<expected)throw Error('Truncated TIFF tile');
- let data=b===1?new Uint8Array(tw*bh*c):fmt[0]===2?new Int16Array(tw*bh*c):new Uint16Array(tw*bh*c),dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
- for(let i=0;i<data.length;i++)data[i]=b===1?dv.getUint8(i):fmt[0]===2?dv.getInt16(i*2,le):dv.getUint16(i*2,le);
- if(fd.Predictor===2){for(let y=0;y<bh;y++)for(let i=c;i<tw*c;i++)data[y*tw*c+i]+=data[y*tw*c+i-c]}else if((fd.Predictor||1)!==1)throw Error('Unsupported TIFF predictor');
- if(cache.size>=16)cache.delete(cache.keys().next().value);cache.set(idx,data);return data}
- return {getWidth:()=>w,getHeight:()=>h,getSamplesPerPixel:()=>n,getFileDirectory:()=>fd,getGeoKeys:()=>geo,getGDALNoData:()=>fd.GDAL_NODATA==null?null:Number(fd.GDAL_NODATA.replace(/\0/g,'')),
- readRasters:async({window=[0,0,w,h],samples=Array.from({length:n},(_,i)=>i),width=window[2]-window[0],height=window[3]-window[1]})=>{
- if(![1,2].includes(b)||!bits.every(x=>x===b*8)||!fmt.every(x=>x===fmt[0]&&(x===1||x===2))||![1,2].includes(planar)||!offsets||!counts)throw Error('Unsupported TIFF band layout or sample format');if(b===1&&fmt[0]===2)throw Error('Signed 8-bit TIFF unsupported');
- let [x0,y0,x1,y1]=window;if(x0<0||y0<0||x1>w||y1>h||x1<=x0||y1<=y0)throw Error('Invalid raster window');
- let out=b===1?new Uint8Array(width*height*samples.length):fmt[0]===2?new Int16Array(width*height*samples.length):new Uint16Array(width*height*samples.length);
- // Group output columns/rows by tile and decode each intersecting tile once.
- let groupsX=new Map(),groupsY=new Map();for(let x=0;x<width;x++){let sx=x0+Math.min(x1-x0-1,Math.floor((x+.5)*(x1-x0)/width)),tx=Math.floor(sx/tw);if(!groupsX.has(tx))groupsX.set(tx,[]);groupsX.get(tx).push([x,sx%tw])}
- for(let y=0;y<height;y++){let sy=y0+Math.min(y1-y0-1,Math.floor((y+.5)*(y1-y0)/height)),ty=Math.floor(sy/th);if(!groupsY.has(ty))groupsY.set(ty,[]);groupsY.get(ty).push([y,sy%th])}
- for(let [ty,ys] of groupsY)for(let [tx,xs] of groupsX){if(planar===1){let d=await tile(tx,ty,0);for(let [y,sy] of ys)for(let [x,sx] of xs){let off=(sy*tw+sx)*n,di=(y*width+x)*samples.length;for(let j=0;j<samples.length;j++)out[di+j]=d[off+samples[j]]}}else for(let j=0;j<samples.length;j++){let d=await tile(tx,ty,samples[j]);for(let [y,sy] of ys)for(let [x,sx] of xs)out[(y*width+x)*samples.length+j]=d[sy*tw+sx]}}
- return out}};
- }
- return {getImage:async(i=0)=>{if(!images[i])throw Error('TIFF image not found');return images[i]},getImageCount:async()=>images.length}
+async function fromBlob(blob, options = {}) {
+  async function buf(off, n) {
+    if (!Number.isSafeInteger(off) || off < 0 || off + n > blob.size) throw Error('TIFF offset outside file');
+    return new DataView(await blob.slice(off, off + n).arrayBuffer());
+  }
+  let h = await buf(0, 16),
+    le = h.getUint8(0) === 73 && h.getUint8(1) === 73,
+    be = h.getUint8(0) === 77 && h.getUint8(1) === 77;
+  if (!le && !be) throw Error('Invalid TIFF byte order');
+  let magic = h.getUint16(2, le),
+    big = magic === 43;
+  if (magic !== 42 && !big) throw Error('Invalid TIFF magic');
+  if (big && (h.getUint16(4, le) !== 8 || h.getUint16(6, le) !== 0)) throw Error('Unsupported BigTIFF offset size');
+  const u64 = (v, p) => {
+    let n = Number(v.getBigUint64(p, le));
+    if (!Number.isSafeInteger(n)) throw Error('TIFF offset exceeds JS safe integer');
+    return n;
+  };
+  const offset = (v, p) => (big ? u64(v, p) : v.getUint32(p, le));
+  let ifd = offset(h, big ? 8 : 4),
+    images = [],
+    seen = new Set();
+  while (ifd && images.length < 64) {
+    if (seen.has(ifd)) throw Error('Circular TIFF IFD');
+    seen.add(ifd);
+    let count = big ? u64(await buf(ifd, 8), 0) : (await buf(ifd, 2)).getUint16(0, le);
+    if (count > 4096) throw Error('Too many TIFF tags');
+    let countBytes = big ? 8 : 2,
+      entryBytes = big ? 20 : 12,
+      inline = big ? 8 : 4,
+      table = await buf(ifd + countBytes, count * entryBytes + inline),
+      fd = {};
+    for (let i = 0; i < count; i++) {
+      let p = i * entryBytes,
+        tag = table.getUint16(p, le),
+        type = table.getUint16(p + 2, le),
+        c = big ? u64(table, p + 4) : table.getUint32(p + 4, le);
+      if (!NAMES[tag] || !TYPES[type]) continue;
+      let size = c * TYPES[type],
+        vp = p + (big ? 12 : 8);
+      if (options.preview && c > 300000) throw Error('LAYOUT');
+      if (size > 64 * 1024 ** 2) throw Error('Excessive TIFF tag');
+      let v, at;
+      if (size <= inline) {
+        v = table;
+        at = vp;
+      } else {
+        v = await buf(offset(table, vp), size);
+        at = 0;
+      }
+      let values = [];
+      for (let j = 0; j < c; j++) {
+        let k = at + j * TYPES[type],
+          n;
+        switch (type) {
+          case 1:
+          case 2:
+          case 7:
+            n = v.getUint8(k);
+            break;
+          case 3:
+            n = v.getUint16(k, le);
+            break;
+          case 4:
+          case 13:
+            n = v.getUint32(k, le);
+            break;
+          case 6:
+            n = v.getInt8(k);
+            break;
+          case 8:
+            n = v.getInt16(k, le);
+            break;
+          case 9:
+            n = v.getInt32(k, le);
+            break;
+          case 11:
+            n = v.getFloat32(k, le);
+            break;
+          case 12:
+            n = v.getFloat64(k, le);
+            break;
+          case 16:
+          case 18:
+            n = u64(v, k);
+            break;
+          case 17:
+            n = Number(v.getBigInt64(k, le));
+            break;
+          case 5:
+            n = v.getUint32(k, le) / v.getUint32(k + 4, le);
+            break;
+          case 10:
+            n = v.getInt32(k, le) / v.getInt32(k + 4, le);
+            break;
+          default:
+            continue;
+        }
+        values.push(n);
+      }
+      fd[NAMES[tag]] =
+        type === 2 ? new TextDecoder().decode(Uint8Array.from(values)) : ARR.has(tag) ? values : values[0];
+    }
+    images.push(makeImage(fd));
+    ifd = offset(table, count * entryBytes);
+  }
+  function makeImage(fd) {
+    let w = fd.ImageWidth,
+      h = fd.ImageLength,
+      n = fd.SamplesPerPixel || 1,
+      bits = fd.BitsPerSample || [1],
+      fmt = fd.SampleFormat || [1],
+      b = bits[0] / 8;
+    let tiled = !!fd.TileOffsets,
+      tw = tiled ? fd.TileWidth : w,
+      th = tiled ? fd.TileLength : Math.min(fd.RowsPerStrip || h, h),
+      offsets = tiled ? fd.TileOffsets : fd.StripOffsets,
+      counts = tiled ? fd.TileByteCounts : fd.StripByteCounts,
+      planar = fd.PlanarConfiguration || 1,
+      nx = Math.ceil(w / tw),
+      ny = Math.ceil(h / th),
+      geo = {};
+    let gd = fd.GeoKeyDirectory || [],
+      map = {
+        1024: 'GTModelTypeGeoKey',
+        1025: 'GTRasterTypeGeoKey',
+        2048: 'GeographicTypeGeoKey',
+        3072: 'ProjectedCSTypeGeoKey',
+        3076: 'ProjLinearUnitsGeoKey',
+      };
+    for (let i = 4; i + 3 < gd.length; i += 4) if (map[gd[i]] && gd[i + 1] === 0) geo[map[gd[i]]] = gd[i + 3];
+    let cache = new Map();
+    async function tile(tx, ty, band) {
+      let idx = ty * nx + tx + (planar === 2 ? band * nx * ny : 0);
+      if (cache.has(idx)) return cache.get(idx);
+      let bh = tiled ? th : Math.min(th, h - ty * th),
+        c = planar === 2 ? 1 : n,
+        expected = tw * bh * c * b;
+      if (
+        options.preview &&
+        (!Number.isSafeInteger(counts[idx]) ||
+          counts[idx] < 1 ||
+          counts[idx] > 64 * 1024 ** 2 ||
+          !Number.isSafeInteger(offsets[idx]) ||
+          offsets[idx] + counts[idx] > blob.size)
+      )
+        throw Error('BLOCK');
+      if (expected > 256 * 1024 ** 2) throw Error('TIFF strip/tile exceeds browser safety limit');
+      let bytes = new Uint8Array(await blob.slice(offsets[idx], offsets[idx] + counts[idx]).arrayBuffer()),
+        compression = fd.Compression || 1;
+      if (compression === 5) bytes = lzw(bytes, expected);
+      else if (compression === 8 || compression === 32946) {
+        const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+        if (options.preview) {
+          const reader = stream.getReader(),
+            out = new Uint8Array(expected);
+          let pos = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (pos + value.length > expected) {
+              await reader.cancel();
+              throw Error('BLOCK');
+            }
+            out.set(value, pos);
+            pos += value.length;
+          }
+          bytes = out.subarray(0, pos);
+        } else bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+      } else if (compression === 32773) {
+        let out = new Uint8Array(expected),
+          i = 0,
+          j = 0;
+        while (i < bytes.length && j < expected) {
+          let k = (bytes[i++] << 24) >> 24;
+          if (k >= 0) {
+            let n = k + 1;
+            if (i + n > bytes.length || j + n > expected) throw Error('Invalid PackBits');
+            out.set(bytes.subarray(i, i + n), j);
+            i += n;
+            j += n;
+          } else if (k !== -128) {
+            let n = 1 - k;
+            if (i >= bytes.length || j + n > expected) throw Error('Invalid PackBits');
+            out.fill(bytes[i++], j, j + n);
+            j += n;
+          }
+        }
+        if (j !== expected) throw Error('Incomplete PackBits');
+        bytes = out;
+      } else if (compression !== 1) throw Error('Unsupported TIFF compression ' + compression);
+      if (bytes.length < expected) throw Error('Truncated TIFF tile');
+      let data =
+          b === 1
+            ? new Uint8Array(tw * bh * c)
+            : fmt[0] === 2
+              ? new Int16Array(tw * bh * c)
+              : new Uint16Array(tw * bh * c),
+        dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let i = 0; i < data.length; i++)
+        data[i] = b === 1 ? dv.getUint8(i) : fmt[0] === 2 ? dv.getInt16(i * 2, le) : dv.getUint16(i * 2, le);
+      if (fd.Predictor === 2) {
+        for (let y = 0; y < bh; y++)
+          for (let i = c; i < tw * c; i++) data[y * tw * c + i] += data[y * tw * c + i - c];
+      } else if ((fd.Predictor || 1) !== 1) throw Error('Unsupported TIFF predictor');
+      if (cache.size >= (options.preview ? 1 : 16)) cache.delete(cache.keys().next().value);
+      cache.set(idx, data);
+      return data;
+    }
+    return {
+      littleEndian: le,
+      getWidth: () => w,
+      getHeight: () => h,
+      getSamplesPerPixel: () => n,
+      getFileDirectory: () => fd,
+      getGeoKeys: () => geo,
+      getGDALNoData: () => (fd.GDAL_NODATA == null ? null : Number(fd.GDAL_NODATA.replace(/\0/g, ''))),
+      readRasters: async ({
+        window = [0, 0, w, h],
+        samples = Array.from({ length: n }, (_, i) => i),
+        width = window[2] - window[0],
+        height = window[3] - window[1],
+      }) => {
+        if (
+          ![1, 2].includes(b) ||
+          !bits.every((x) => x === b * 8) ||
+          !fmt.every((x) => x === fmt[0] && (x === 1 || x === 2)) ||
+          ![1, 2].includes(planar) ||
+          !offsets ||
+          !counts
+        )
+          throw Error('Unsupported TIFF band layout or sample format');
+        if (b === 1 && fmt[0] === 2) throw Error('Signed 8-bit TIFF unsupported');
+        let [x0, y0, x1, y1] = window;
+        if (x0 < 0 || y0 < 0 || x1 > w || y1 > h || x1 <= x0 || y1 <= y0) throw Error('Invalid raster window');
+        let out =
+          b === 1
+            ? new Uint8Array(width * height * samples.length)
+            : fmt[0] === 2
+              ? new Int16Array(width * height * samples.length)
+              : new Uint16Array(width * height * samples.length);
+        // Group output columns/rows by tile and decode each intersecting tile once.
+        let groupsX = new Map(),
+          groupsY = new Map();
+        for (let x = 0; x < width; x++) {
+          let sx = x0 + Math.min(x1 - x0 - 1, Math.floor(((x + 0.5) * (x1 - x0)) / width)),
+            tx = Math.floor(sx / tw);
+          if (!groupsX.has(tx)) groupsX.set(tx, []);
+          groupsX.get(tx).push([x, sx % tw]);
+        }
+        for (let y = 0; y < height; y++) {
+          let sy = y0 + Math.min(y1 - y0 - 1, Math.floor(((y + 0.5) * (y1 - y0)) / height)),
+            ty = Math.floor(sy / th);
+          if (!groupsY.has(ty)) groupsY.set(ty, []);
+          groupsY.get(ty).push([y, sy % th]);
+        }
+        for (let [ty, ys] of groupsY)
+          for (let [tx, xs] of groupsX) {
+            if (planar === 1) {
+              let d = await tile(tx, ty, 0);
+              for (let [y, sy] of ys)
+                for (let [x, sx] of xs) {
+                  let off = (sy * tw + sx) * n,
+                    di = (y * width + x) * samples.length;
+                  for (let j = 0; j < samples.length; j++) out[di + j] = d[off + samples[j]];
+                }
+            } else
+              for (let j = 0; j < samples.length; j++) {
+                let d = await tile(tx, ty, samples[j]);
+                for (let [y, sy] of ys)
+                  for (let [x, sx] of xs) out[(y * width + x) * samples.length + j] = d[sy * tw + sx];
+              }
+          }
+        return out;
+      },
+    };
+  }
+  return {
+    getImage: async (i = 0) => {
+      if (!images[i]) throw Error('TIFF image not found');
+      return images[i];
+    },
+    getImageCount: async () => images.length,
+  };
 }
 
 // Original raster pixel coordinates, evaluated at pixel centres.
@@ -260,7 +597,7 @@ function makeReport(rows,opts,recommend=()=>[]){
  if(opts.method)body+=block(l('Method and diagnostic records','วิธีประเมินและบันทึกข้อผิดพลาด'),table(['#',l('Image file','ชื่อไฟล์ภาพ'),l('Method / parameters','วิธี / พารามิเตอร์'),l('Errors (original diagnostics)','ข้อผิดพลาด (ข้อความต้นฉบับ)')],rows.map((r,i)=>[i+1,h(r.name),h(l(r.method,r.method==='Full scene'?'เต็มภาพ':r.method==='5-crop'?'สุ่ม 5 ส่วน':r.method)+'; seed='+r.settings.seed+'; bands='+r.settings.bands+'; cutoff='+r.settings.cutoff),h(r.errors.join('; ')||'—')])));
  if(opts.guidance)body+=block(l('Review guidance','ข้อแนะนำการตรวจทาน'),table(['#',l('Image file','ชื่อไฟล์ภาพ'),l('Guidance','ข้อแนะนำ')],rows.filter(r=>r.status!=='PASS'||r.flags.includes(false)).map(r=>[rows.indexOf(r)+1,h(r.name),recommend(r,opts.lang).map(h).join('<br>')||'—'])));
  if(opts.sign)body+=block(l('Review and approval','การตรวจทานและรับรอง'),'<div class="sign"><div>'+h(l('Prepared by','ผู้จัดทำ'))+'<p>'+h(opts.author||'___________________')+'</p>'+h(l('Signature / date','ลายมือชื่อ / วันที่'))+' __________________</div><div>'+h(l('Reviewed by','ผู้ตรวจทาน'))+'<p>'+h(opts.reviewer||'___________________')+'</p>'+h(l('Signature / date','ลายมือชื่อ / วันที่'))+' __________________</div></div>');
- return '<!doctype html><html lang="'+(th?'th':'en')+'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+h(title)+'</title><style>'+REPORT_CSS+'</style></head><body><div class="toolbar"><button onclick="window.print()">'+h(l('Print / Save as PDF','พิมพ์ / บันทึก PDF'))+'</button></div><main><header><div class="brand">GISTDA / RELIs <span>CALIBRATION & VALIDATION</span></div><div class="kicker">THEOS · EARTH OBSERVATION · QUALITY CONTROL</div><h1>'+h(title)+'</h1><div class="meta"><div>'+h(l('Report date (YYYY-MM-DD)','วันที่รายงาน (ปี-เดือน-วัน)'))+'<b>'+h(date)+'</b></div><div>'+h(l('Report reference','เลขที่รายงาน'))+'<b>'+h(opts.ref||'—')+'</b></div><div>'+h(l('Prepared by','ผู้จัดทำ'))+'<b>'+h(opts.author||'—')+'</b></div></div></header>'+body+'<section class="basis"><h2>'+h(l('Assessment basis','หลักเกณฑ์การประเมิน'))+'</h2><p>'+h(l('Thresholds (NIQE / BRISQUE / PIQE; lower is better): ','เกณฑ์ (NIQE / BRISQUE / PIQE; ยิ่งต่ำยิ่งดี): ')+rules.join('; '))+'</p><p>'+h(l('PASS: the selected minimum number of metrics pass, with all metrics calculated. ERROR: incomplete calculation; excluded from the pass-count distribution. Means use available finite values only.','ผ่าน: ผ่านตามจำนวนดัชนีขั้นต่ำที่เลือกและคำนวณครบทุกดัชนี ERROR: คำนวณไม่ครบ ไม่นับในกลุ่มจำนวนดัชนีที่ผ่าน ค่าเฉลี่ยใช้เฉพาะค่าที่คำนวณได้'))+' · '+h(l('Applied minimum: ','ขั้นต่ำที่ใช้: ')+acceptance+'/3')+'</p>'+note(l('Independent browser implementation; equivalence with NaraSpace remains to be validated. No-reference scores do not establish geometric or radiometric accuracy. Not final product certification.','วิธีคำนวณในเบราว์เซอร์ยังต้องยืนยันความเทียบเท่ากับ NaraSpace ดัชนีแบบไม่ใช้ภาพอ้างอิงไม่ได้ยืนยันความถูกต้องทางเรขาคณิตหรือรังสี ไม่ใช่การรับรองผลิตภัณฑ์ขั้นสุดท้าย'))+'</section><footer>© GISTDA / RELIs · THEOS SR Quality Portal v5.0.0 · '+h(l('Generated (UTC)','สร้างเมื่อ (UTC)'))+' '+h(now)+' · '+h(l('Full audit: JSON export','ข้อมูลตรวจสอบฉบับเต็ม: ส่งออก JSON'))+'</footer></main></body></html>';
+ return '<!doctype html><html lang="'+(th?'th':'en')+'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+h(title)+'</title><style>'+REPORT_CSS+'</style></head><body><div class="toolbar"><button onclick="window.print()">'+h(l('Print / Save as PDF','พิมพ์ / บันทึก PDF'))+'</button></div><main><header><div class="brand">GISTDA / RELIs <span>CALIBRATION & VALIDATION</span></div><div class="kicker">THEOS · EARTH OBSERVATION · QUALITY CONTROL</div><h1>'+h(title)+'</h1><div class="meta"><div>'+h(l('Report date (YYYY-MM-DD)','วันที่รายงาน (ปี-เดือน-วัน)'))+'<b>'+h(date)+'</b></div><div>'+h(l('Report reference','เลขที่รายงาน'))+'<b>'+h(opts.ref||'—')+'</b></div><div>'+h(l('Prepared by','ผู้จัดทำ'))+'<b>'+h(opts.author||'—')+'</b></div></div></header>'+body+'<section class="basis"><h2>'+h(l('Assessment basis','หลักเกณฑ์การประเมิน'))+'</h2><p>'+h(l('Thresholds (NIQE / BRISQUE / PIQE; lower is better): ','เกณฑ์ (NIQE / BRISQUE / PIQE; ยิ่งต่ำยิ่งดี): ')+rules.join('; '))+'</p><p>'+h(l('PASS: the selected minimum number of metrics pass, with all metrics calculated. ERROR: incomplete calculation; excluded from the pass-count distribution. Means use available finite values only.','ผ่าน: ผ่านตามจำนวนดัชนีขั้นต่ำที่เลือกและคำนวณครบทุกดัชนี ERROR: คำนวณไม่ครบ ไม่นับในกลุ่มจำนวนดัชนีที่ผ่าน ค่าเฉลี่ยใช้เฉพาะค่าที่คำนวณได้'))+' · '+h(l('Applied minimum: ','ขั้นต่ำที่ใช้: ')+acceptance+'/3')+'</p>'+note(l('Independent browser implementation; equivalence with NaraSpace remains to be validated. No-reference scores do not establish geometric or radiometric accuracy. Not final product certification.','วิธีคำนวณในเบราว์เซอร์ยังต้องยืนยันความเทียบเท่ากับ NaraSpace ดัชนีแบบไม่ใช้ภาพอ้างอิงไม่ได้ยืนยันความถูกต้องทางเรขาคณิตหรือรังสี ไม่ใช่การรับรองผลิตภัณฑ์ขั้นสุดท้าย'))+'</section><footer>© GISTDA / RELIs · THEOS SR Quality Portal v5.0.2 · '+h(l('Generated (UTC)','สร้างเมื่อ (UTC)'))+' '+h(now)+' · '+h(l('Full audit: JSON export','ข้อมูลตรวจสอบฉบับเต็ม: ส่งออก JSON'))+'</footer></main></body></html>';
 }
 const REPORT_CSS=`
 @page{size:A4 portrait;margin:14mm 12mm 15mm}*{box-sizing:border-box}body{margin:0;background:#e8edf3;color:#18334c;font:11px/1.5 "Segoe UI",Tahoma,Arial,sans-serif}main{max-width:210mm;margin:12px auto;background:white;padding:14mm;box-shadow:0 3px 18px #152d4620}.toolbar{max-width:210mm;margin:12px auto;text-align:right}.toolbar button{background:#075c78;color:white;padding:10px 20px;border:0;border-radius:5px;font-weight:bold;cursor:pointer}header{border-top:5px solid #12344e;padding-top:13px;border-bottom:1px solid #97adbf;margin-bottom:19px}.brand{font-weight:800;color:#153a58;font-size:16px;letter-spacing:.6px}.brand span{font-size:8px;margin-left:10px;color:#536e81}.kicker{font-size:8px;letter-spacing:1.2px;color:#08748a;margin:15px 0 3px}h1{font-size:23px;line-height:1.25;margin:0 0 14px;overflow-wrap:anywhere}.meta{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;background:#f0f5f8;padding:11px;margin-bottom:10px;font-size:9px;color:#526b7c}.meta b{display:block;color:#18334c;font-size:11px;overflow-wrap:anywhere}section{margin:17px 0}h2{font-size:14px;line-height:1.35;color:#123a56;border-left:3px solid #138399;padding-left:8px;margin:0 0 10px;break-after:avoid}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:7px;margin:0 0 12px;break-inside:avoid}.cards div{border:1px solid #c9d9e5;border-top:3px solid #137d91;border-radius:3px;padding:10px;background:#f6f9fb}.cards small{display:block;color:#536b7e;font-size:9px}.cards strong{display:block;font-size:17px;color:#12344e;overflow-wrap:anywhere;margin-top:4px;font-variant-numeric:tabular-nums}table{border-collapse:collapse;width:100%;table-layout:auto;font-size:9.5px;line-height:1.4;font-variant-numeric:tabular-nums}thead{display:table-header-group}th{text-align:left;background:#183d58;color:#fff;padding:7px 5px;font-weight:600}td{padding:7px 5px;border-bottom:1px solid #d2dee6;vertical-align:top;overflow-wrap:anywhere;word-break:break-word}td:nth-child(2){min-width:70px}tbody tr:nth-child(even){background:#f2f6f9}tr,tfoot{break-inside:avoid}tfoot{font-weight:bold;border-top:2px solid #164660;background:#eaf2f7}td .metric{display:block;color:#52697b;font-size:8px;white-space:normal}.PASS{color:#006747;font-weight:bold}.FAIL{color:#a51f35;font-weight:bold}.ERROR{color:#895600;font-weight:bold}.note{font-size:9px;color:#526778;line-height:1.55;background:#f2f6f9;border-left:2px solid #91aab9;padding:8px 10px;break-inside:avoid}.distribution{font-size:10px}.sign{display:grid;grid-template-columns:1fr 1fr;gap:22px;break-inside:avoid}.sign div{border:1px solid #c9d9e5;padding:12px;overflow-wrap:anywhere}.sign p{margin:16px 0}.basis p{margin:5px 0}footer{border-top:1px solid #9eb0bf;color:#526b7e;font-size:8px;padding:9px 0;overflow-wrap:anywhere}@media print{body{background:white}main{max-width:none;margin:0;padding:0;box-shadow:none}.toolbar{display:none}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}@media screen and (max-width:600px){main{margin:0;padding:14px}.meta,.sign{grid-template-columns:1fr}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}table{font-size:8px}}
@@ -580,8 +917,10 @@ const $=id=>document.getElementById(id),tr=(e,h)=>$('lang').value==='TH'?h:e,esc
 let r=null,preview=null,selected=[],rows=[],worker=null,sources={},current=null,drag=null;
 const advice=[['Inspect unnatural textures, ringing, source scene type and SR settings.','ตรวจพื้นผิวเทียม ขอบภาพ ประเภทพื้นที่ และพารามิเตอร์ SR'],['Inspect blur, noise, oversmoothing and sharpening.','ตรวจความเบลอ สัญญาณรบกวน ภาพเรียบและคมเกินไป'],['Inspect local blocks, seams, ringing and noise.','ตรวจบล็อก รอยต่อ ขอบภาพ และสัญญาณรบกวน']];
 function lang(){$('manualLink').href='./manual.html#'+$('lang').value.toLowerCase();shapeControls();$('modelStatus').textContent=validModels(window.QC_MODELS)?tr('Trained NIQE and BRISQUE models loaded.','โหลดโมเดล NIQE และ BRISQUE แล้ว'):tr('NIQE / BRISQUE not loaded. Run QC will download trained parameters automatically.','ยังไม่มีโมเดล NIQE / BRISQUE เมื่อเริ่ม QC จะดาวน์โหลดพารามิเตอร์จริงอัตโนมัติ');document.documentElement.lang=$('lang').value.toLowerCase();document.querySelectorAll('[data-en]').forEach(e=>e.textContent=e.dataset[$('lang').value.toLowerCase()]);render();fileInfo();draw();updateThemeLabel()}
-try{$('lang').value=localStorage.getItem('theos-lang')==='EN'?'EN':'TH'}catch{$('lang').value='TH'}
-$('lang').onchange=()=>{try{localStorage.setItem('theos-lang',$('lang').value)}catch{}lang()};document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>{x.classList.toggle('active',x===b);x.setAttribute('aria-selected',String(x===b))});document.querySelectorAll('.panel').forEach(x=>x.hidden=x.id!==b.dataset.tab);document.body.dataset.page=b.dataset.tab;window.scrollTo(0,0)});
+// Always start in English. Language changes are scoped to the current page.
+$('lang').value='EN';
+$('lang').onchange=lang;
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>{x.classList.toggle('active',x===b);x.setAttribute('aria-selected',String(x===b))});document.querySelectorAll('.panel').forEach(x=>x.hidden=x.id!==b.dataset.tab);document.body.dataset.page=b.dataset.tab;window.scrollTo(0,0)});
 function download(blob,name){let url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000)}
 function coords(){return ['x','y','cw','ch'].map(k=>Number($(k).value))}
 function setcoords(v){['x','y','cw','ch'].forEach((k,i)=>$(k).value=v[i]);draw()}
@@ -650,7 +989,7 @@ function render(){$('qc').classList.toggle('noResults',!rows.length);let s=stats
 function detail(){let r=rows[current];$('detail').textContent=r?[r.name,r.w+' × '+r.h+' | '+r.method+' | seed='+r.settings.seed+' | thresholds='+r.settings.thresholds.join(', '),...r.errors,...recommendations(r)].join('\n'):tr('Select an image row to review details.','เลือกแถวภาพเพื่อดูรายละเอียด')}
 function csvcell(x){let s=String(x??'');if(/^[=+\-@\t\r]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"'}
 $('csv').onclick=()=>{let header=['File','Width','Height','Valid pixels','Valid area km2','CRS','NIQE','BRISQUE','PIQE','NIQE status','BRISQUE status','PIQE status','Passed','QC','Seconds','Method','Thresholds','Required metrics','Seed','Bands','Samples','Errors'];let data=rows.map(r=>[r.name,r.w,r.h,r.pixels,r.areaKm2,r.crs,...r.values,...r.flags.map(v=>v===null?'ERROR':v?'PASS':'FAIL'),r.passed,r.status,r.seconds,r.method,r.settings.thresholds,r.settings.required??2,r.settings.seed,r.settings.bands,JSON.stringify(r.samples),r.errors.join('; ')]);download(new Blob(['\ufeff'+[header,...data].map(r=>r.map(csvcell).join(',')).join('\r\n')],{type:'text/csv'}),'THEOS_SR_QC.csv')};
-$('json').onclick=()=>download(new Blob([JSON.stringify({version:'5.0.0-browser',sources,created:new Date().toISOString(),rows},null,2)],{type:'application/json'}),'THEOS_SR_QC_audit.json');
+$('json').onclick=()=>download(new Blob([JSON.stringify({version:'5.0.2-browser',sources,created:new Date().toISOString(),rows},null,2)],{type:'application/json'}),'THEOS_SR_QC_audit.json');
 $('reportDate').value=new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
 $('print').onclick=async()=>{if(!rows.length||reportGenerating)return;const opts={title:$('reportTitle').value,date:$('reportDate').value,lang:$('reportLang').value,ref:$('reportRef').value,author:$('reportAuthor').value,reviewer:$('reportReviewer').value,coverage:$('reportCoverage').checked,summary:$('reportSummary').checked,results:$('reportResults').checked,quicklook:$('reportQuicklook').value,time:$('reportTime').checked,method:$('reportMethod').checked,guidance:$('advice').checked,sign:$('reportSign').checked};if(!opts.date){$('reportDate').reportValidity();$('reportMsg').textContent=tr('Please enter a report date.','กรุณาระบุวันที่รายงาน');return}const snapshot=rows.slice();reportGenerating=true;$('print').disabled=true;try{
  let missing=0;const results=[];
@@ -973,23 +1312,95 @@ function resolveAsset(rec, index, manual = '') {
     choices,
   };
 }
-function archivePreview(rec, index, file) {
+function archivePreview(rec, index, file, relink = false) {
+  if (file && file.capabilities?.canDownload !== true) return null;
   const stem = file?.name.replace(/\.tiff?$/i, '');
-  const ids = [rec.props.jobId, rec.props.productId, index.stems.get(stem)?.length === 1 ? stem : null].filter(
-    (id) => id && id !== rec.props.sceneId,
-  );
-  for (const id of ids) {
-    const a = index.thumbs.get(id);
-    if (
-      a?.length === 1 &&
-      a[0].capabilities?.canDownload === true &&
-      Number(a[0].size) > 0 &&
-      Number(a[0].size) <= 5000000
-    )
-      return a[0];
+  const unique = stem && index.stems.get(stem)?.length === 1;
+  const keys = [];
+  if (unique) keys.push(stem, file.name);
+  // Never reuse an unrelated job thumbnail after the operator changed the file.
+  if (rec && !relink)
+    for (const k of [rec.props.jobId, rec.props.productId]) {
+      if (k && k !== rec.props.sceneId && (!file || !index.stems.has(k) || (k === stem && unique))) keys.push(k);
+    }
+  for (const k of new Set(keys)) {
+    for (const suffix of ['', '_quicklook', '_preview', '_thumb', '.quicklook']) {
+      const a = index.thumbs.get(k + suffix);
+      if (!a?.length) continue;
+      if (
+        a.length === 1 &&
+        a[0].capabilities?.canDownload === true &&
+        Number(a[0].size) > 0 &&
+        Number(a[0].size) <= 5000000
+      )
+        return a[0];
+      // A duplicate filename never decides which scene to display.
+      break;
+    }
   }
   return null;
 }
+// Do not consume a full-size file if the host ignores a bounded Range request.
+// Drive's CORS configuration may hide Content-Range, so verify the response length too.
+async function readPreviewBytes(res, start, end, total, limit, progress = () => {}) {
+  const cancel = () => {
+    try {
+      res.body?.cancel()?.catch(() => {});
+    } catch {}
+  };
+  const fail = (code) => {
+    cancel();
+    throw Error(code);
+  };
+  if (!res.ok) fail('HTTP_' + res.status);
+  const partial = start !== 0 || end !== total;
+  if (partial && res.status !== 206) fail('RANGE');
+  const expected = end - start;
+  if (!Number.isSafeInteger(expected) || expected < 1 || expected > limit || start < 0 || end > total)
+    fail('BOUNDS');
+  const contentRange = res.headers.get('content-range');
+  if (contentRange && contentRange.toLowerCase() !== 'bytes ' + start + '-' + (end - 1) + '/' + total)
+    fail('RANGE');
+  const size = res.headers.get('content-length');
+  if (size !== null && Number(size) !== expected) fail('TRUNCATED');
+  if (!res.body) fail('TRUNCATED');
+  const reader = res.body.getReader();
+  let used = 0,
+    parts = [],
+    pending = [],
+    chunkLength = 0,
+    lastUpdate = 0;
+  // Form intermediate Blobs instead of concatenating a huge TIFF in the JS heap.
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      used += value.length;
+      if (used > expected) {
+        await reader.cancel();
+        throw Error('BOUNDS');
+      }
+      pending.push(value);
+      chunkLength += value.length;
+      if (chunkLength >= 2 * 1024 ** 2) {
+        parts.push(new Blob(pending));
+        pending = [];
+        chunkLength = 0;
+      }
+      if (Date.now() - lastUpdate > 150) {
+        progress(used / expected);
+        lastUpdate = Date.now();
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (used !== expected) throw Error('TRUNCATED');
+  if (pending.length) parts.push(new Blob(pending));
+  progress(1);
+  return new Blob(parts);
+}
+
 function archivePortalUrl(file, download = false) {
   if (!file || !/^[a-zA-Z0-9_-]+$/.test(file.id)) return '';
   const raw = download ? file.webContentLink : file.webViewLink;
@@ -1198,6 +1609,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     if (remote.has(focusId)) resetSelection();
     stopScan();
     cache.clear();
+    previewCache.clear();
     index = tiffIndex([]);
     manualLinks.clear();
     releasePreviews();
@@ -1726,6 +2138,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       );
     } catch (e) {
       updated = null;
+      previewCache.clear();
       stopScan();
       problem(
         e.message +
@@ -2745,31 +3158,208 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     }
   }
 
-  // The catalog never fabricates an image. Render the actual footprint when a thumbnail is absent.
+  // Cache only the small rendered image in this tab. Discard it when the account changes.
   let observer,
     renderId = 0,
     urls = [],
     previewLoads = 0,
-    previewQueue = [];
+    previewQueue = [],
+    lightbox;
+  const previewCache = new Map(),
+    runs = new Set();
   function releasePreviews() {
     renderId++;
     observer?.disconnect();
+    observer = null;
     previewQueue = [];
-    for (let url of urls) URL.revokeObjectURL(url);
+    for (const active of runs) active.abort();
+    runs.clear();
+    if (lightbox?.open) lightbox.close();
+    for (const url of urls) URL.revokeObjectURL(url);
     urls = [];
   }
   function loadNext() {
-    while (previewLoads < 3 && previewQueue.length) {
+    while (previewLoads < 2 && previewQueue.length) {
       const task = previewQueue.shift();
       previewLoads++;
-      task()
-        .catch(() => {})
-        .finally(() => {
-          previewLoads--;
-          loadNext();
-        });
+      task().finally(() => {
+        previewLoads--;
+        loadNext();
+      });
     }
   }
+  function remember(key, value) {
+    previewCache.delete(key);
+    previewCache.set(key, value);
+    let bytes = 0;
+    for (const obj of previewCache.values()) bytes += obj.blob.size;
+    while (previewCache.size > 40 || bytes > 12 * 1024 ** 2) {
+      const first = previewCache.keys().next().value;
+      bytes -= previewCache.get(first).blob.size;
+      previewCache.delete(first);
+    }
+  }
+  const mib = (bytes) => (Math.ceil(bytes / 104857.6) / 10).toLocaleString('en-US') + ' MiB';
+  function previewKey(file, sidecar) {
+    return JSON.stringify([file, sidecar].map((f) => f && [f.id, f.name, f.version, f.modifiedTime, f.size]));
+  }
+  async function mediaForPreview(file, signal, range = null, long = false) {
+    if (!updated || !authenticated() || file.capabilities?.canDownload !== true || !/^[\w-]+$/.test(file.id))
+      throw Error('HTTP_403');
+    const opts = { Authorization: 'Bearer ' + token };
+    if (range) opts.Range = 'bytes=' + range[0] + '-' + (range[1] - 1);
+    const url = 'https://www.googleapis.com/drive/v3/files/' + file.id + '?alt=media&supportsAllDrives=true';
+    const timeout = AbortSignal.timeout(long ? 240000 : 30000);
+    const response = await fetch(url, {
+      headers: opts,
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: AbortSignal.any([signal, timeout]),
+    });
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {});
+      throw Error('HTTP_' + response.status);
+    }
+    return response;
+  }
+  function encodePreview(draw, width, height) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    draw(canvas.getContext('2d'));
+    return new Promise((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(Error('DECODE'))), 'image/jpeg', 0.9),
+    );
+  }
+  async function jpegForPreview(file, signal) {
+    const res = await mediaForPreview(file, signal);
+    const total = Number(res.headers.get('content-length')) || Number(file.size);
+    if (!Number.isSafeInteger(total) || total <= 0 || total > 5000000) {
+      res.body?.cancel().catch(() => {});
+      throw Error('SIZE');
+    }
+    const blob = await readPreviewBytes(res, 0, total, total, 5000000);
+    const header = new Uint8Array(await blob.slice(0, 8).arrayBuffer());
+    const type =
+      header[0] === 255 && header[1] === 216 && header[2] === 255
+        ? 'image/jpeg'
+        : header[0] === 137 && header[1] === 80 && header[2] === 78 && header[3] === 71
+          ? 'image/png'
+          : '';
+    if (!type) throw Error('DECODE');
+    const bitmap = await createImageBitmap(blob.slice(0, blob.size, type));
+    try {
+      const [w, h] = quicklookDimensions(bitmap.width, bitmap.height, 700);
+      const small = await encodePreview((ctx) => ctx.drawImage(bitmap, 0, 0, w, h), w, h);
+      return { kind: 'quicklook', blob: small };
+    } finally {
+      bitmap.close();
+    }
+  }
+  async function renderTiff(file, signal, explicit, progress) {
+    if (!window.CATALOG_WORKER_SOURCE) throw Error('BUILD');
+    const size = Number(file.size);
+    let remaining = explicit ? 1024 ** 3 : 6 * 1024 ** 2,
+      reads = 0;
+    if (!Number.isSafeInteger(size) || size < 16) throw Error('SIZE');
+    const url = URL.createObjectURL(new Blob([window.CATALOG_WORKER_SOURCE], { type: 'text/javascript' }));
+    let worker, cancel, timer;
+    try {
+      worker = new Worker(url);
+      const frame = await new Promise((resolve, reject) => {
+        cancel = () => reject(Error('ABORT'));
+        if (signal.aborted) return cancel();
+        signal.addEventListener('abort', cancel, { once: true });
+        timer = setTimeout(() => reject(Error('TIME')), explicit ? 270000 : 50000);
+        worker.onerror = () => reject(Error('WORKER'));
+        worker.onmessage = async ({ data }) => {
+          try {
+            if (signal.aborted) return cancel();
+            if (data.type === 'ready') return resolve(data);
+            if (data.type !== 'read') throw Error(data.message || 'DECODE');
+            const { start, end } = data;
+            if (
+              ![start, end].every(Number.isSafeInteger) ||
+              start < 0 ||
+              end <= start ||
+              end > size ||
+              end - start > remaining ||
+              ++reads > 12
+            )
+              throw Error('BUDGET');
+            const isRange = start !== 0 || end !== size;
+            const res = await mediaForPreview(file, signal, isRange ? [start, end] : null, explicit);
+            const blob = await readPreviewBytes(res, start, end, size, remaining, explicit ? progress : undefined);
+            remaining -= blob.size;
+            if (!signal.aborted) worker.postMessage({ type: 'bytes', blob });
+          } catch (err) {
+            reject(err);
+          }
+        };
+        worker.postMessage({ type: 'start', size, explicit });
+      });
+      signal.throwIfAborted();
+      const blob = await encodePreview(
+        (ctx) => ctx.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0),
+        frame.width,
+        frame.height,
+      );
+      return { kind: frame.kind, blob };
+    } finally {
+      clearTimeout(timer);
+      if (cancel) signal.removeEventListener('abort', cancel);
+      worker?.terminate();
+      URL.revokeObjectURL(url);
+    }
+  }
+  function seeImage(src, caption, name, value, saveName) {
+    if (!authenticated() || !updated) return;
+    const dlg = el('dialog', 'catalogLightbox');
+    lightbox = dlg;
+    const head = el('div', 'sheethead'),
+      close = button('×', () => dlg.close(), 'iconbtn');
+    close.setAttribute('aria-label', tr('Close', 'ปิด'));
+    head.append(el('strong', '', caption), close);
+    const pic = new Image();
+    pic.alt = name;
+    pic.src = src;
+    const foot = el('div', 'imageFoot');
+    foot.append(el('span', '', name));
+    if (value.kind !== 'detail' && saveName)
+      foot.append(
+        button(
+          tr('Save preview JPG', 'บันทึกภาพย่อ JPG'),
+          () => {
+            if (authenticated() && updated) download(value.blob, saveName + '.jpg');
+          },
+          'secondary',
+          'download',
+        ),
+      );
+    dlg.append(head, pic, foot);
+    if (value.kind === 'detail')
+      dlg.append(
+        el(
+          'p',
+          'muted',
+          tr(
+            'Central portion only. Use Full scene on the card to view the entire image.',
+            'ตัวอย่างเฉพาะส่วนกลาง กดดูเต็มฉากที่การ์ดเพื่อดูภาพทั้งหมด',
+          ),
+        ),
+      );
+    dlg.addEventListener(
+      'close',
+      () => {
+        dlg.remove();
+        if (lightbox === dlg) lightbox = null;
+      },
+      { once: true },
+    );
+    document.body.append(dlg);
+    dlg.showModal();
+  }
+
   function footprintGraphic(features) {
     const [x, y, X, Y] = scanBounds(features),
       w = X - x,
@@ -2811,44 +3401,206 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     );
     return svg;
   }
-  function previewFor(rec, file) {
-    let stage = el('div', 'thumb');
-    if (!rec) {
-      stage.innerHTML = ico('file', 36);
-      stage.append(el('small', '', 'GeoTIFF'));
+  function previewFor(rec, a) {
+    const file = a.file,
+      id = renderId,
+      stage = el('div', 'thumb'),
+      badge = el('small', 'previewBadge');
+    const name = file?.name || rec?.job || '';
+    const placeholder = rec ? footprintGraphic(rec.features) : el('span', 'tiffPlaceholder');
+    if (!rec) placeholder.innerHTML = ico('file', 36);
+    badge.setAttribute('role', 'status');
+    stage.append(placeholder, badge);
+    badge.textContent = rec ? 'AOI' : 'GeoTIFF';
+    if (!authenticated() || !updated || ['restricted', 'unknown', 'ambiguous'].includes(a.state)) {
+      badge.textContent +=
+        a.state === 'restricted'
+          ? tr(' · Restricted', ' · จำกัดสิทธิ์')
+          : a.state === 'ambiguous'
+            ? tr(' · Select file', ' · เลือกไฟล์')
+            : '';
       return stage;
     }
-    const thumb = archivePreview(rec, index, file),
-      id = renderId;
-    stage.append(footprintGraphic(rec.features), el('small', '', 'AOI'));
-    if (thumb && authenticated()) {
-      stage.loadThumb = () => {
-        previewQueue.push(async () => {
-          if (id !== renderId) return;
-          const res = await driveGet('files/' + thumb.id, { alt: 'media', supportsAllDrives: 'true' });
-          const b = await res.blob();
-          if (
-            id !== renderId ||
-            !stage.isConnected ||
-            !['image/png', 'image/jpeg'].includes(b.type) ||
-            b.size > 5000000
-          )
-            return;
-          const url = URL.createObjectURL(b),
-            img = new Image();
-          urls.push(url);
-          img.alt = thumb.name;
-          img.src = url;
-          await img.decode();
-          if (id === renderId) stage.replaceChildren(img, el('small', '', 'Quicklook'));
-        });
-        loadNext();
-      };
-      if (observer) observer.observe(stage);
-      else stage.loadThumb();
+    const thumb = archivePreview(
+      rec,
+      index,
+      file,
+      rec && manualLinks.has(rec.job) && !!(rec.props.archiveAsset || rec.props.archiveFileId),
+    );
+    if (!thumb && (!file || a.state !== 'ready')) {
+      badge.textContent += tr(' · No linked preview', ' · ยังไม่มีภาพย่อ');
+      return stage;
     }
+    const stamp = previewKey(file, thumb),
+      size = Number(file?.size),
+      large = size > 6 * 1024 ** 2;
+    const mayLoad = large && size <= 1024 ** 3;
+    const alive = () => id === renderId && stage.isConnected && authenticated() && updated;
+    const saveName =
+      file && index.stems.get(file.name.replace(/\.tiff?$/i, ''))?.length === 1
+        ? file.name.replace(/\.tiff?$/i, '')
+        : rec?.job;
+    let run, last;
+    const caption = (k) =>
+      ({
+        quicklook: tr('Quicklook', 'ภาพย่อ'),
+        tiff: tr('Full scene', 'เต็มฉาก'),
+        overview: tr('Full scene', 'เต็มฉาก'),
+        detail: tr('Center detail', 'เฉพาะกลางภาพ'),
+      })[k];
+    function setBadge(message, state) {
+      badge.textContent = message;
+      stage.dataset.preview = state;
+      badge.title = message;
+    }
+    function addFullButton() {
+      if (!mayLoad) return;
+      const label = tr('Full scene', 'ดูเต็มฉาก') + ' · ' + mib(size);
+      const action = button(label, () => start(true), 'previewAction');
+      action.title =
+        tr('Read the full TIFF to build a preview', 'อ่านไฟล์ TIFF ทั้งหมดเพื่อสร้างภาพย่อ') + ' · ' + mib(size);
+      stage.append(action);
+    }
+    async function show(value) {
+      if (!alive()) return;
+      const url = URL.createObjectURL(value.blob),
+        img = new Image();
+      urls.push(url);
+      img.alt = name;
+      img.src = url;
+      await img.decode();
+      if (!alive()) return;
+      const view = el('button', 'previewOpen');
+      view.setAttribute('aria-label', tr('Enlarge preview of ', 'ขยายภาพตัวอย่าง ') + name);
+      view.title = tr('Enlarge preview', 'ขยายภาพตัวอย่าง');
+      view.append(img);
+      view.onclick = () => seeImage(url, caption(value.kind), name, value, saveName);
+      stage.replaceChildren(view, badge);
+      setBadge(caption(value.kind), value.kind);
+      if (value.kind === 'detail') addFullButton();
+      last = value;
+    }
+    function failed(err, explicit) {
+      if (!alive()) return;
+      const code = err.message || '';
+      const denied = ['HTTP_401', 'HTTP_403', 'HTTP_404'].includes(code);
+      const message =
+        code === 'HTTP_401'
+          ? tr('Reconnect Drive', 'เชื่อมต่อ Drive ใหม่')
+          : code === 'HTTP_403'
+            ? tr('Access denied', 'ไม่มีสิทธิ์อ่านไฟล์')
+            : code === 'HTTP_404'
+              ? tr('File not found', 'ไม่พบไฟล์')
+              : code === 'HTTP_429'
+                ? tr('Drive busy · try later', 'Drive ไม่ว่าง ลองใหม่ภายหลัง')
+                : code === 'NODATA'
+                  ? tr('No data in sample', 'ตัวอย่างไม่มีข้อมูล')
+                  : ['RANGE', 'BUDGET'].includes(code)
+                    ? mayLoad
+                      ? tr('Full read needed', 'ต้องอ่านทั้งไฟล์')
+                      : tr('Add a quicklook', 'เพิ่มภาพย่อ JPG')
+                    : code === 'BUILD'
+                      ? tr('Refresh the page', 'โหลดหน้าเว็บใหม่')
+                      : ['LAYOUT', 'BLOCK', 'LIMIT'].includes(code) || code.includes('Unsupported')
+                        ? tr('TIFF format needs a JPG', 'TIFF รูปแบบนี้ต้องใช้ JPG')
+                        : tr('Preview unavailable', 'เปิดภาพย่อไม่ได้');
+      if (!last) stage.replaceChildren(placeholder, badge);
+      else {
+        stage.querySelector('.previewAction')?.remove();
+      }
+      setBadge(last ? caption(last.kind) + ' · ' + tr('Load failed', 'โหลดไม่สำเร็จ') : message, 'error');
+      if (file && !denied) {
+        if (mayLoad && !explicit && !['LAYOUT', 'BLOCK', 'HTTP_429', 'BUILD'].includes(code)) addFullButton();
+        else {
+          const retry = button(tr('Retry', 'ลองใหม่'), () => start(false), 'previewAction');
+          stage.append(retry);
+        }
+        const note = el(
+          'div',
+          'previewHint',
+          tr('For a quicklook, add ', 'เพิ่มภาพย่อชื่อ ') +
+            (saveName || rec?.job || 'preview') +
+            '.jpg' +
+            tr(' to Archive and refresh.', ' ใน Archive แล้วอัปเดต'),
+        );
+        if (!last && stage.isConnected && !stage.parentElement.querySelector('.previewHint')) stage.after(note);
+      }
+    }
+    function start(explicit = false) {
+      if (id !== renderId || run) return;
+      const ctrl = new AbortController();
+      runs.add(ctrl);
+      run = ctrl;
+      const current = () => alive() && !ctrl.signal.aborted;
+      stage.parentElement?.querySelector('.previewHint')?.remove();
+      stage.querySelector('.previewAction')?.remove();
+      setBadge(
+        explicit ? tr('Reading TIFF…', 'กำลังอ่าน TIFF…') : tr('Loading preview…', 'กำลังโหลดภาพ…'),
+        'loading',
+      );
+      if (explicit) {
+        stage.append(
+          button(
+            tr('Cancel', 'ยกเลิก'),
+            () => {
+              ctrl.abort();
+              runs.delete(ctrl);
+              run = null;
+              if (last) show(last).catch(() => {});
+              else failed(Error('RANGE'), false);
+            },
+            'previewAction',
+          ),
+        );
+      }
+      const task = async () => {
+        try {
+          if (!current()) return;
+          let value = explicit ? null : previewCache.get(stamp);
+          if (!value && !explicit && thumb) {
+            try {
+              value = await jpegForPreview(thumb, ctrl.signal);
+            } catch (e) {
+              if (!file || ['HTTP_401', 'HTTP_429'].includes(e.message)) throw e;
+            }
+          }
+          if (!current()) return;
+          if (!value && file && a.state === 'ready') {
+            value = await renderTiff(file, ctrl.signal, explicit, (ratio) => {
+              if (current())
+                setBadge(
+                  ratio === 1
+                    ? tr('Decoding…', 'กำลังสร้างภาพ…')
+                    : tr('Reading ', 'กำลังอ่าน ') + Math.round(ratio * 100) + '%',
+                  'loading',
+                );
+            });
+          }
+          if (!current()) return;
+          if (!value) throw Error('EMPTY');
+          remember(stamp, value);
+          await show(value);
+        } catch (error) {
+          if (current()) failed(error, explicit);
+        } finally {
+          if (run === ctrl) run = null;
+          runs.delete(ctrl);
+          ctrl.abort();
+        }
+      };
+      if (explicit) previewQueue.unshift(task);
+      else previewQueue.push(task);
+      loadNext();
+    }
+    stage.loadThumb = () => start();
+    if (observer) observer.observe(stage);
+    else
+      Promise.resolve().then(() => {
+        if (alive()) start();
+      });
     return stage;
   }
+
   function resetCatalog() {
     restrictJobs = null;
     catLimit = 24;
@@ -2912,7 +3664,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       data = el('div', 'prodData'),
       actions = el('div', 'prodActions'),
       head = el('div', 'between');
-    card.append(previewFor(rec, a.file), data, actions);
+    card.append(previewFor(rec, a), data, actions);
     if (rec) {
       let status = el(
         'span',
@@ -2975,7 +3727,8 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     sessionBar();
     if (window.IntersectionObserver)
       observer = new IntersectionObserver(
-        (entries) => {
+        (entries, watcher) => {
+          if (watcher !== observer) return;
           for (let v of entries)
             if (v.isIntersecting) {
               observer.unobserve(v.target);

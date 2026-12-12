@@ -15,3 +15,7 @@ def join(names):
 poly=(p/'vendor/poly.js').read_text(encoding='utf-8')
 area=poly+'\n'+join(['geometry.js'])+"\nself.onmessage=e=>{try{self.postMessage({value:planCoverage(e.data,self.polygonClipping)})}catch(err){self.postMessage({error:String(err.message||err)})}}"
 (p/'area-worker.js').write_text('window.AREA_SOURCE='+json.dumps(area)+';\n',encoding='utf-8')
+# The catalog worker receives only authorized image bytes.
+preview=join(['tiff.js','viewer.js','catalog-preview.js','catalog-worker.js'])
+with (p/'worker-bundle.js').open('a',encoding='utf-8') as f:
+    f.write("window.CATALOG_WORKER_SOURCE="+json.dumps("'use strict';\n"+preview)+";\n")

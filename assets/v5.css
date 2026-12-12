@@ -1591,3 +1591,141 @@ body:has(dialog[open]) {
     display: none;
   }
 }
+.thumb {
+  isolation: isolate;
+}
+.thumb .previewOpen {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  inset: 0;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  cursor: zoom-in;
+  min-height: 0;
+}
+.thumb .previewOpen img {
+  position: absolute;
+  inset: 0;
+  object-fit: contain;
+  height: 100%;
+  width: 100%;
+}
+.thumb .previewOpen:hover {
+  background: #123144;
+}
+.thumb .previewOpen:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+.thumb .previewBadge {
+  pointer-events: none;
+  letter-spacing: 0;
+  font-size: 11px;
+  left: 9px;
+  bottom: 9px;
+  color: #e8f4fe;
+}
+.thumb .previewAction {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  min-height: 29px;
+  height: auto;
+  font-size: 11px;
+  line-height: 1.45;
+  font-weight: 600;
+  padding: 5px 10px;
+  color: #e1ffff;
+  background: #092638f0;
+  border: 1px solid #74c6d1;
+  border-radius: 7px;
+}
+.thumb .previewAction:hover {
+  background: #10546a;
+}
+.thumb[data-preview='loading'] .previewBadge::before {
+  content: '';
+  display: inline-block;
+  margin-right: 6px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid #6bd6df;
+  border-right-color: transparent;
+  animation: pvspin 0.9s linear infinite;
+}
+@keyframes pvspin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .thumb[data-preview='loading'] .previewBadge::before {
+    animation: none;
+  }
+}
+.thumb[data-preview='error'] .previewBadge {
+  color: #ffdb9c;
+}
+.previewHint {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  padding: 10px 15px;
+  background: var(--sub);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+dialog.catalogLightbox {
+  width: min(790px, 94vw);
+  max-height: 94dvh;
+  overflow: auto;
+  padding: 15px 19px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--text);
+}
+.catalogLightbox::backdrop {
+  background: #000a;
+}
+.catalogLightbox .sheethead,
+.catalogLightbox .imageFoot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 15px;
+}
+.catalogLightbox .sheethead {
+  padding: 0 0 8px;
+  margin: 0;
+  background: none;
+}
+.catalogLightbox img {
+  width: 100%;
+  height: min(60dvh, 570px);
+  display: block;
+  object-fit: contain;
+  background: #06131d;
+  border-radius: 9px;
+}
+.imageFoot {
+  margin-top: 14px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.imageFoot > span {
+  flex: 1;
+  min-width: 150px;
+  overflow-wrap: anywhere;
+}
+.imageFoot button {
+  flex-shrink: 0;
+}
