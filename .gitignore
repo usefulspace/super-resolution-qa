@@ -1,0 +1,8 @@
+*.tif
+*.tiff
+*.zip
+*.aux.xml
+node_modules/
+__pycache__/
+dist/
+data/trained.json
