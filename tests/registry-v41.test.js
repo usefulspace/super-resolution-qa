@@ -1,0 +1,96 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+import {folderId,validClientId,cropMetadata,DEFAULT_DRIVE_SETTINGS,initialDriveSettings} from '../assets/registry-support.js';
+import {scanValid,makeFootprint} from '../assets/footprint.js';
+const code=readFileSync(new URL('../assets/registry.js',import.meta.url),'utf8'),worldCode=readFileSync(new URL('../assets/world-basemap.js',import.meta.url),'utf8');
+test('Drive settings accept folder URLs and raw IDs; reject non-folder URLs, other hosts and secrets',()=>{
+ assert.equal(folderId('  https://drive.google.com/drive/u/0/folders/ABCDEFGHIJKL?usp=sharing '),'ABCDEFGHIJKL');
+ assert.equal(folderId('ABCDEFGHIJKL'),'ABCDEFGHIJKL');assert.equal(folderId('https://drive.google.com/open?id=ABCDEFGHIJKL'),'ABCDEFGHIJKL');
+ assert.equal(folderId('https://drive.google.com/file/d/ABCDEFGHIJKL/view'),'');assert.equal(folderId('https://example.com/drive/folders/ABCDEFGHIJKL'),'');
+ assert.equal(validClientId('1234-abcd.apps.googleusercontent.com'),true);assert.equal(validClientId('GOCSPX-fake-secret'),false);
+});
+test('filename metadata is explicit and unverified; never invent acquisition date',()=>{
+ const p=cropMetadata('IMG_T2V_20240122102043_ORTHO_PMS_32_rect_crop_sr.tif','SR-id','2026-12-12T00:00:00Z');
+ assert.equal(p.acquisitionTime,'2024-01-22T10:20:43.000Z');assert.equal(p.sceneId,'IMG_T2V_20240122102043_ORTHO_PMS_32');assert.equal(p.satellite,'THEOS-2');assert.equal(p.metadataVerified,false);
+ assert.equal(cropMetadata('unknown.tif','SR-id','now').acquisitionTime,null);assert.equal(cropMetadata('IMG_T2V_20240230010101_test.tif','id','now').acquisitionTime,null);
+});
+function fixture(protocol='https:',stored=null,usePrefill=false){
+ const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
+ class El {
+  constructor(tag='div'){this.tag=tag;this.children=[];this.style={};this.dataset={};this.value='';this.textContent='';this.disabled=false;this.events={};this.attrs={};this.clientWidth=800;this.clientHeight=620}
+  setAttribute(k,v){this.attrs[k]=String(v)} append(...x){this.children.push(...x)} replaceChildren(...x){this.children=x} addEventListener(k,fn){(this.events[k]??=[]).push(fn)} querySelectorAll(){return []} click(){this.onclick?.();for(let fn of this.events.click||[])fn()} get parentElement(){return this}
+ }
+ const elements=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new El()]));
+ const tabs={},storage=new Map(),downloads=[],requests=[];if(stored!==null)storage.set('theos-drive-v4',stored);
+ const $=id=>{assert.ok(elements[id],'Missing HTML ID: '+id);return elements[id]};
+ const document={createElement:tag=>new El(tag),createElementNS:(ns,tag)=>new El(tag),querySelector:s=>tabs[s]??=(new El()),head:new El()};
+ const mocks={folderError:false,empty:true,oauthError:null};
+ const google={accounts:{oauth2:{initTokenClient:opts=>({requestAccessToken:()=>{if(mocks.oauthError)opts.error_callback({type:mocks.oauthError});else opts.callback({access_token:'TEST_TOKEN',expires_in:3600})}}),revoke:()=>{}}}};
+ const source={file:{name:'IMG_T2V_20240122102043_ORTHO_PMS_32.tif'},w:3,h:2,n:1,fd:{ModelPixelScale:[2,3,0],ModelTiepoint:[0,0,0,500000,1500000,0]},geo:{GTModelTypeGeoKey:1,ProjectedCSTypeGeoKey:32647},im:{getGDALNoData:()=>9,readRasters:async({window:[x,y,X,Y]})=>Uint16Array.from(Array.from({length:Y-y},(_,j)=>[0,9,1,2,9,3].slice((y+j)*3+x,(y+j)*3+X)).flat())}};
+ for(let k of ['regSearch','regFrom','regTo','regFilter','catSearch','catFrom','catTo','regScene','regDate'])$(k).value='';
+ $('cropShape').value='rect';$('catQC').value='all';$('driveClient').value='123-abcd.apps.googleusercontent.com';$('driveRegistry').value='https://drive.google.com/drive/folders/REGISTRY012345';$('driveArchive').value='ARCHIVE012345';
+ const ctx=vm.createContext({$,document,window:{google},google,location:{protocol,hostname:'usefulspace.github.io',origin:'https://usefulspace.github.io'},localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},tr:(e,h)=>e,esc:String,stat:(k,v)=>k+': '+v+';',fmt:String,URL,URLSearchParams,Blob,AbortSignal,folderId,validClientId,cropMetadata,DEFAULT_DRIVE_SETTINGS,initialDriveSettings,scanValid,makeFootprint,download:(b,n)=>downloads.push([b,n]),now:()=>new Date().toISOString(),r:source,baseCanvas:{},shape:null,coords:()=>[0,0,3,2],exporting:false,draw:()=>{},setTimeout,clearTimeout,requestAnimationFrame:fn=>setTimeout(fn,0),crypto:{randomUUID:()=> 'test-unique-job'},fetch:async u=>{
+  const url=new URL(u);requests.push(url);
+  if(mocks.folderError&&url.pathname.endsWith('REGISTRY012345'))return new Response(JSON.stringify({error:{status:'NOT_FOUND'}}),{status:404});
+  if(url.pathname.endsWith('/files'))return new Response(JSON.stringify({files:[]}));
+  return new Response(JSON.stringify({id:'ok',name:url.pathname.endsWith('REGISTRY012345')?'Registry folder':'Archive folder',mimeType:'application/vnd.google-apps.folder',trashed:false}));
+ }});
+ vm.runInContext(worldCode+'\n'+code,ctx);
+ if(usePrefill)return {$,tabs,storage,downloads,requests,mocks,ctx};
+ $('driveClient').value='123-abcd.apps.googleusercontent.com';$('driveRegistry').value='https://drive.google.com/drive/folders/REGISTRY012345';$('driveArchive').value='ARCHIVE012345';
+ return {$,tabs,storage,downloads,requests,mocks,ctx};
+}
+function walk(el){return [el,...el.children.flatMap(walk)]}
+async function until(fn){for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,5))}assert.fail('Timed out')}
+test('offline world map contains real Natural Earth country polygons and Thai reference city',()=>{
+ const f=fixture(),countries=vm.runInContext('WORLD_BASEMAP',f.ctx),places=vm.runInContext('WORLD_PLACES',f.ctx);
+ assert.equal(countries.length,177);assert.ok(countries.find(x=>x[0]==='Thailand')?.[2].length>100);
+ assert.ok(places.some(x=>x[0]==='Bangkok'));const els=walk(f.$('registryMap'));assert.ok(els.filter(e=>e.tag==='path').length>=177);assert.equal(els.filter(e=>e.tag==='image').length,0);assert.ok(els.some(e=>e.textContent.includes('Natural Earth')));
+});
+test('Crop downloads exact valid footprint on page 1 and map reuses the same job without downloading again',async()=>{
+ let f=fixture();await f.$('cropGeo').onclick();assert.equal(f.downloads.length,1);assert.ok(f.downloads[0][1].endsWith('.geojson'));assert.match(f.$('cropMsg').textContent,/4 px/);assert.equal(Object.keys(f.tabs).filter(x=>x.includes('data-tab="registry"')).length,0);
+ let geo=JSON.parse(await f.downloads[0][0].text());assert.equal(geo.features.length,2);assert.equal(geo.features[0].properties.validPixels,4);assert.equal(geo.features[0].properties.validAreaKm2,24/1e6);assert.equal(geo.features[0].properties.metadataVerified,false);
+ // Fake draw re-enables buttons after async crop, as main.js does in the real UI.
+ f.$('cropGeo').disabled=false;await f.$('cropMap').onclick();assert.equal(f.downloads.length,1);assert.equal(f.$('regJob').value,geo.features[0].properties.jobId);assert.equal(f.$('mapAOI').disabled,false);assert.match(f.$('regSelected').textContent,/Valid pixels: 4/);
+});
+test('Save & connect verifies both folders, empty registry is distinguished from failure',async()=>{
+ let f=fixture();await f.$('driveSave').onclick();await until(()=>f.$('driveState').dataset.state==='ok');
+ assert.equal(f.requests.length,4);assert.match(f.$('driveState').textContent,/Update successful/);assert.match(f.$('driveState').textContent,/contains no GeoJSON/);assert.ok(f.storage.has('theos-drive-v4'));
+ f.mocks.folderError=true;await f.$('driveRefresh').onclick();assert.equal(f.$('driveState').dataset.state,'error');assert.match(f.$('driveState').textContent,/Registry: Drive HTTP 404/);assert.match(f.$('driveState').textContent,/not confirmed current/);
+});
+test('File opening and popup failures are actionable; Update prompts connection when disconnected',async()=>{
+ let local=fixture('file:');await local.$('driveSave').onclick();assert.equal(local.$('driveState').dataset.state,'error');assert.match(local.$('driveState').textContent,/HTTPS/);assert.equal(local.requests.length,0);
+ let f=fixture();f.mocks.oauthError='popup_failed_to_open';await f.$('driveRefresh').onclick();assert.match(f.$('driveState').textContent,/popup was blocked/);assert.equal(f.requests.length,0);assert.equal(f.$('driveConnect').disabled,false);
+});
+
+test('v4.1.1 fresh browsers receive all three project defaults and no auto-connect',()=>{
+ const f=fixture('https:',null,true);
+ assert.equal(f.$('driveClient').value,'966742918231-l6oe0s4tn2c7osiehj0pkrmakov2hvn1.apps.googleusercontent.com');
+ assert.equal(folderId(f.$('driveRegistry').value),'1oUuHf8wVm6OZflsQZDdXts_39WPOKWol');
+ assert.equal(folderId(f.$('driveArchive').value),'1CSt2F7kcy3DM64d12SSJNLi8p1CCRZtS');
+ assert.equal(f.requests.length,0);
+ assert.equal(f.$('driveState').dataset.state,'idle');
+});
+test('saved custom configuration persists; reset restores default without network, even after custom connection',async()=>{
+ const saved={client:'1234-custom.apps.googleusercontent.com',reg:'REGISTRY012345',arc:'ARCHIVE012345'};
+ const f=fixture('https:',JSON.stringify(saved),true);
+ assert.equal(f.$('driveClient').value,saved.client);
+ assert.equal(f.$('driveRegistry').value,saved.reg);
+ assert.equal(f.$('driveArchive').value,saved.arc);
+ await f.$('driveSave').onclick();await until(()=>f.$('driveState').dataset.state==='ok');
+ const before=f.requests.length;f.$('driveReset').onclick();
+ assert.equal(f.requests.length,before);
+ assert.equal(f.$('driveClient').value,DEFAULT_DRIVE_SETTINGS.client);
+ assert.equal(f.$('driveRegistry').value,DEFAULT_DRIVE_SETTINGS.reg);
+ assert.equal(f.$('driveArchive').value,DEFAULT_DRIVE_SETTINGS.arc);
+ assert.equal(f.storage.has('theos-drive-v4'),false);
+ assert.equal(f.$('driveState').dataset.state,'idle');
+});
+test('corrupt, incomplete, duplicate and inaccessible storage fall back to defaults',()=>{
+ for(const value of ['invalid JSON','{}',JSON.stringify({client:DEFAULT_DRIVE_SETTINGS.client,reg:'REGISTRY012345',arc:'REGISTRY012345'})]){
+  assert.deepEqual(initialDriveSettings({getItem:()=>value}),DEFAULT_DRIVE_SETTINGS);
+ }
+ assert.deepEqual(initialDriveSettings({getItem:()=>{throw Error('storage denied')}}),DEFAULT_DRIVE_SETTINGS);
+});
