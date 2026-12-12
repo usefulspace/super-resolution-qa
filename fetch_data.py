@@ -1,4 +1,27 @@
-"""Fetch upstream static trained parameters at build time, never satellite imagery."""
+"""Keep the existing Pages workflow working with v5's bundled model."""
+import sys
+
+def use_bundled_model():
+    import hashlib
+    import json
+    from pathlib import Path
+    folder = Path('data')
+    source = (folder / 'trained.js').read_bytes().replace(b'\r\n', b'\n')
+    expected = 'e1d6b153e51ae16d836d178c0a4126fb76d64f586f8a52835babb815dd0174db'
+    if hashlib.sha256(source).hexdigest() != expected:
+        raise SystemExit("Model bundle differs from v5.0.0. Restore data/trained.js from the update ZIP.")
+    raw = source.decode('utf-8').strip().removeprefix('window.QC_MODELS=').removesuffix(';')
+    model = json.loads(raw)
+    if not all(key in model for key in ('niqe', 'brisque', 'sources')):
+        raise SystemExit("Model bundle is incomplete.")
+    (folder / 'trained.json').write_bytes(raw.encode('utf-8'))
+    print('Verified bundled v5 model parameters for the existing Pages workflow.')
+
+if '--refresh' not in sys.argv:
+    use_bundled_model()
+    raise SystemExit(0)
+
+# Maintainer-only online refresh. Review the results and update the version pin before shipping.
 import urllib.request, pathlib, re, json, hashlib, io
 import numpy as np
 P=pathlib.Path('data');P.mkdir(parents=True,exist_ok=True)

@@ -1,3 +1,6 @@
+import * as geo from '../assets/geometry.js';
+import * as archive from '../assets/archive.js';
+import {ico} from '../assets/icons.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -9,7 +12,7 @@ test('Drive settings accept folder URLs and raw IDs; reject non-folder URLs, oth
  assert.equal(folderId('  https://drive.google.com/drive/u/0/folders/ABCDEFGHIJKL?usp=sharing '),'ABCDEFGHIJKL');
  assert.equal(folderId('ABCDEFGHIJKL'),'ABCDEFGHIJKL');assert.equal(folderId('https://drive.google.com/open?id=ABCDEFGHIJKL'),'ABCDEFGHIJKL');
  assert.equal(folderId('https://drive.google.com/file/d/ABCDEFGHIJKL/view'),'');assert.equal(folderId('https://example.com/drive/folders/ABCDEFGHIJKL'),'');
- assert.equal(validClientId('1234-abcd.apps.googleusercontent.com'),true);assert.equal(validClientId('GOCSPX-fake-secret'),false);
+ assert.equal(validClientId('1234-abcd.apps.googleusercontent.com'),true);assert.equal(validClientId('0000-fake-secret'),false);
 });
 test('filename metadata is explicit and unverified; never invent acquisition date',()=>{
  const p=cropMetadata('IMG_T2V_20240122102043_ORTHO_PMS_32_rect_crop_sr.tif','SR-id','2026-12-12T00:00:00Z');
@@ -19,8 +22,8 @@ test('filename metadata is explicit and unverified; never invent acquisition dat
 function fixture(protocol='https:',stored=null,usePrefill=false){
  const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
  class El {
-  constructor(tag='div'){this.tag=tag;this.children=[];this.style={};this.dataset={};this.value='';this.textContent='';this.disabled=false;this.events={};this.attrs={};this.clientWidth=800;this.clientHeight=620}
-  setAttribute(k,v){this.attrs[k]=String(v)} append(...x){this.children.push(...x)} replaceChildren(...x){this.children=x} addEventListener(k,fn){(this.events[k]??=[]).push(fn)} querySelectorAll(){return []} click(){this.onclick?.();for(let fn of this.events.click||[])fn()} get parentElement(){return this}
+  constructor(tag='div'){this.tag=tag;this.children=[];this.style={};this.dataset={};this.value='';this.textContent='';this.disabled=false;this.hidden=true;this.events={};this.attrs={};this.clientWidth=800;this.clientHeight=620}
+  closest(){return this} setAttribute(k,v){this.attrs[k]=String(v)} append(...x){this.children.push(...x)} replaceChildren(...x){this.children=x} addEventListener(k,fn){(this.events[k]??=[]).push(fn)} querySelectorAll(){return []} click(){this.onclick?.();for(let fn of this.events.click||[])fn()} get parentElement(){return this}
  }
  const elements=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new El()]));
  const tabs={},storage=new Map(),downloads=[],requests=[];if(stored!==null)storage.set('theos-drive-v4',stored);
@@ -31,7 +34,7 @@ function fixture(protocol='https:',stored=null,usePrefill=false){
  const source={file:{name:'IMG_T2V_20240122102043_ORTHO_PMS_32.tif'},w:3,h:2,n:1,fd:{ModelPixelScale:[2,3,0],ModelTiepoint:[0,0,0,500000,1500000,0]},geo:{GTModelTypeGeoKey:1,ProjectedCSTypeGeoKey:32647},im:{getGDALNoData:()=>9,readRasters:async({window:[x,y,X,Y]})=>Uint16Array.from(Array.from({length:Y-y},(_,j)=>[0,9,1,2,9,3].slice((y+j)*3+x,(y+j)*3+X)).flat())}};
  for(let k of ['regSearch','regFrom','regTo','regFilter','catSearch','catFrom','catTo','regScene','regDate'])$(k).value='';
  $('cropShape').value='rect';$('catQC').value='all';$('driveClient').value='123-abcd.apps.googleusercontent.com';$('driveRegistry').value='https://drive.google.com/drive/folders/REGISTRY012345';$('driveArchive').value='ARCHIVE012345';
- const ctx=vm.createContext({$,document,window:{google},google,location:{protocol,hostname:'usefulspace.github.io',origin:'https://usefulspace.github.io'},localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},tr:(e,h)=>e,esc:String,stat:(k,v)=>k+': '+v+';',fmt:String,URL,URLSearchParams,Blob,AbortSignal,folderId,validClientId,cropMetadata,DEFAULT_DRIVE_SETTINGS,initialDriveSettings,scanValid,makeFootprint,download:(b,n)=>downloads.push([b,n]),now:()=>new Date().toISOString(),r:source,baseCanvas:{},shape:null,coords:()=>[0,0,3,2],exporting:false,draw:()=>{},setTimeout,clearTimeout,requestAnimationFrame:fn=>setTimeout(fn,0),crypto:{randomUUID:()=> 'test-unique-job'},fetch:async u=>{
+ const ctx=vm.createContext({...geo,...archive,ico,$,document,window:{google},google,location:{protocol,hostname:'usefulspace.github.io',origin:'https://usefulspace.github.io'},localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},tr:(e,h)=>e,esc:String,stat:(k,v)=>k+': '+v+';',fmt:String,URL,URLSearchParams,Blob,AbortSignal,folderId,validClientId,cropMetadata,DEFAULT_DRIVE_SETTINGS,initialDriveSettings,scanValid,makeFootprint,download:(b,n)=>downloads.push([b,n]),now:()=>new Date().toISOString(),r:source,baseCanvas:{},shape:null,coords:()=>[0,0,3,2],exporting:false,draw:()=>{},setTimeout,clearTimeout,requestAnimationFrame:fn=>setTimeout(fn,0),crypto:{randomUUID:()=> 'test-unique-job'},fetch:async u=>{
   const url=new URL(u);requests.push(url);
   if(mocks.folderError&&url.pathname.endsWith('REGISTRY012345'))return new Response(JSON.stringify({error:{status:'NOT_FOUND'}}),{status:404});
   if(url.pathname.endsWith('/files'))return new Response(JSON.stringify({files:[]}));

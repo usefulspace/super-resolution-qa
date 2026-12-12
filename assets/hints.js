@@ -1,5 +1,7 @@
 // Bilingual, local contextual help. No changes to calculation or input values.
 export const parameterHints={
+budget:["Optional area budget to compare against the per-job sum. Local only.","ใส่โควตาพื้นที่เพื่อเทียบกับผลรวมรายงาน เก็บเฉพาะในหน้าต่างนี้"],
+pickFilter:["Search files listed directly inside the connected Archive folder.","ค้นหาเฉพาะไฟล์ที่อยู่ในโฟลเดอร์ Archive ที่เชื่อมต่อ"],
 driveClient:["Google Cloud OAuth web client ID, not a secret.", "OAuth client ID จาก Google Cloud ไม่ใช่รหัสลับ"],
 driveRegistry:["Private registry folder URL or ID.", "URL หรือ ID โฟลเดอร์ GeoJSON ส่วนตัว"],
 driveArchive:["Private archive folder URL or ID.", "URL หรือ ID โฟลเดอร์ภาพส่วนตัว"],
@@ -17,7 +19,7 @@ regAsset:["Exact unique archive filename or file ID.", "ชื่อไฟล์
 catSearch:["Search product or source scene.", "ค้นหาผลิตภัณฑ์หรือฉาก"],
 catFrom:["Acquisition start date UTC.", "วันเริ่มถ่าย UTC"],
 catTo:["Acquisition end date UTC.", "วันสิ้นสุดถ่าย UTC"],
-catQC:["Default shows completed products with 3/3 passing.", "ค่าเริ่มต้นแสดงผลิตภัณฑ์ที่ผ่าน 3/3"],
+catQC:["Show all jobs by default, or filter by QC, status or download availability.","เริ่มจากงานทั้งหมด เลือกคัดตาม QC สถานะงาน หรือความพร้อมดาวน์โหลด"],
 
  required:['Default 2/3 follows NaraSpace technical document; Strict 3/3 requires every metric to pass. All three scores must be available.','ค่าเริ่มต้น 2/3 ตามเอกสาร NaraSpace แบบเข้มงวด 3/3 ต้องผ่านทุกดัชนี และต้องคำนวณครบ'],
  compareSplit:['Drag the divider to reveal more of either image.','ลากเส้นแบ่งเพื่อดูภาพก่อนและหลังมากขึ้น'],
@@ -69,7 +71,7 @@ export function initParameterHints(){
   y=Math.max(pad,Math.min(y,window.innerHeight-h-pad));popup.style.left=x+'px';popup.style.top=y+'px';
  }
  function hide(){clearTimeout(leaveTimer);if(active)active.setAttribute('aria-expanded','false');active=null;pinned=false;popup.hidden=true}
- function show(el){clearTimeout(leaveTimer);if(active!==el){hide();active=el}popup.textContent=parameterHints[el.dataset.hint][language()];popup.hidden=false;el.setAttribute('aria-expanded','true');place()}
+ function show(el){(el.closest('dialog')||document.body).append(popup);clearTimeout(leaveTimer);if(active!==el){hide();active=el}popup.textContent=parameterHints[el.dataset.hint][language()];popup.hidden=false;el.setAttribute('aria-expanded','true');place()}
  for(const [id,translations] of Object.entries(parameterHints)){
   const input=document.getElementById(id),label=input?.closest('label');if(!label)continue;label.removeAttribute('title');
   const icon=document.createElement('span');icon.className='parameter-hint';icon.textContent='i';icon.tabIndex=0;icon.setAttribute('role','button');icon.dataset.hint=id;icon.setAttribute('aria-expanded','false');icon.setAttribute('aria-controls',popup.id);icon.setAttribute('aria-label','Information: '+id);
