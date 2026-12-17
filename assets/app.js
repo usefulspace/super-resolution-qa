@@ -3790,6 +3790,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       'driveRegistry',
       'driveArchive',
       'driveSave',
+      'driveSaveOnly',
       'driveReset',
       'driveConnect',
       'driveRefresh',
@@ -3798,7 +3799,36 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     ])
       R(k).disabled = on;
   }
+  const snapshotKey = 'theos-catalog-v511';
+  let cachedAt = null;
+  function scopeKey(s) { return JSON.stringify([s.client, folderId(s.reg), folderId(s.arc)]); }
+  function persistCatalog() {
+    if (!activeSettings || !cachedAt) return;
+    try {
+      localStorage.setItem(snapshotKey, JSON.stringify({scope: scopeKey(activeSettings), at: cachedAt,
+        records: [...remote.values()], assets: archive, links: [...manualLinks]}));
+    } catch { R('catSync').textContent = tr('Catalog cache could not be saved (storage full or blocked).', 'บันทึก Catalog ไม่ได้ พื้นที่เต็มหรือถูกบล็อก'); }
+  }
+  function restoreCatalog() {
+    try {
+      const v = JSON.parse(localStorage.getItem(snapshotKey) || 'null');
+      if (!v || v.scope !== scopeKey(settings()) || !Array.isArray(v.records) || !Array.isArray(v.assets) || !Array.isArray(v.links)) return;
+      const next = tiffIndex(v.assets);
+      for (const rec of v.records) if (!rec || typeof rec.job !== 'string' || !rec.props || !Array.isArray(rec.features)) return;
+      activeSettings = settings(); cachedAt = v.at;
+      for (const rec of v.records) remote.set(rec.job, rec);
+      archive = v.assets; index = next;
+      for (const pair of v.links) if (Array.isArray(pair) && remote.has(pair[0]) && index.ids.has(pair[1])) manualLinks.set(...pair);
+    } catch { /* malformed or unavailable cache */ }
+  }
+  function expireSession() {
+    clearTimeout(expiryTimer); token = null; expiresAt = 0; connected = false; updated = null;
+    cache.clear(); previewCache.clear(); releasePreviews(); stopScan(); linkChoice = null;
+    overlap = null; lastMatches = []; renderRegistry();
+  }
   function clearOnline() {
+    cachedAt = null;
+    try { localStorage.removeItem(snapshotKey); } catch {}
     clearTimeout(expiryTimer);
     if (remote.has(focusId)) resetSelection();
     stopScan();
@@ -3911,7 +3941,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     let s;
     try {
       s = validatedSettings();
-      if (activeSettings && JSON.stringify(activeSettings) !== JSON.stringify(s)) clearOnline();
+      if (activeSettings && scopeKey(activeSettings) !== scopeKey(s)) clearOnline();
       activeSettings = s;
       saveSettings(s);
       if (
@@ -3931,7 +3961,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
         await refresh();
         return;
       }
-      if (remote.size || index.list.length) clearOnline();
+      if (remote.size || index.list.length) expireSession();
       token = null;
       connected = false;
       updated = null;
@@ -3986,7 +4016,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       try {
         let client = google.accounts.oauth2.initTokenClient({
           client_id: s.client,
-          scope: 'https://www.googleapis.com/auth/drive.readonly',
+          scope: 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file',
           callback: async (resp) => {
             if (resp.error || !resp.access_token) {
               fail(resp.error || 'access_denied');
@@ -4003,13 +4033,13 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
                   if (busy) {
                     setTimeout(() => {
                       if (!authenticated()) {
-                        clearOnline();
+                        expireSession();
                         problem(tr('Session expired. Reconnect Drive.', 'เซสชันหมดอายุ เชื่อมต่อ Drive อีกครั้ง'));
                       }
                     }, 31000);
                     return;
                   }
-                  clearOnline();
+                  expireSession();
                   problem(tr('Session expired. Reconnect Drive.', 'เซสชันหมดอายุ เชื่อมต่อ Drive อีกครั้ง'));
                 },
                 Math.max(0, expiresAt - Date.now()),
@@ -4029,6 +4059,15 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     }
   }
   R('driveSave').onclick = R('driveConnect').onclick = connectDrive;
+  R('driveSaveOnly').onclick = () => {
+    try {
+      const s = validatedSettings();
+      if (activeSettings && scopeKey(activeSettings) !== scopeKey(s)) clearOnline();
+      activeSettings = s;
+      localStorage.setItem('theos-drive-v4', JSON.stringify(s));
+      driveState('idle', tr('Links saved in this browser. Connect to update.', 'บันทึกลิงก์ในเบราว์เซอร์แล้ว เชื่อมต่อเพื่ออัปเดต'));
+    } catch(e) { problem(e.message); }
+  };
   R('driveReset').onclick = () => {
     if (busy || authPending) return;
     clearOnline();
@@ -4058,9 +4097,8 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
   };
   for (let k of ['driveClient', 'driveRegistry', 'driveArchive'])
     R(k).addEventListener('input', () => {
-      if (activeSettings && JSON.stringify(activeSettings) !== JSON.stringify(settings())) {
-        clearOnline();
-        activeSettings = null;
+      if (activeSettings && scopeKey(activeSettings) !== scopeKey(settings())) {
+        expireSession();
       }
       driveState(
         'idle',
@@ -4088,7 +4126,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       } catch {}
       let reason = b?.error?.errors?.[0]?.reason || b?.error?.status || '';
       if (res.status === 401) {
-        clearOnline();
+        expireSession();
         throw Error(
           tr(
             'Google session expired (401). Click Connect or Update Coverage again.',
@@ -4125,7 +4163,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
         await driveGet('files', {
           q: "'" + id + "' in parents and trashed=false",
           fields:
-            'incompleteSearch,nextPageToken,files(version,id,name,mimeType,size,modifiedTime,webViewLink,webContentLink,capabilities(canDownload))',
+            'incompleteSearch,nextPageToken,files(version,id,name,mimeType,size,createdTime,modifiedTime,webViewLink,webContentLink,capabilities(canDownload))',
           pageSize: '1000',
           supportsAllDrives: 'true',
           includeItemsFromAllDrives: 'true',
@@ -4137,6 +4175,32 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       page = body.nextPageToken;
     } while (page);
     return result;
+  }
+  function isSharedLink(f) { return /^THEOS_SHARED_LINK_[\w-]+\.json$/.test(f.name || ''); }
+  async function readSharedLinks(files, s) {
+    const links = new Map();
+    const events = files.filter(isSharedLink).sort((a,b) =>
+      String(a.createdTime || a.modifiedTime || '').localeCompare(String(b.createdTime || b.modifiedTime || '')) || a.id.localeCompare(b.id));
+    for (const f of events) {
+      const e = await (await driveGet('files/' + f.id, {alt:'media',supportsAllDrives:'true'})).json();
+      if (e.schema !== 'theos-shared-link-v1' || typeof e.job !== 'string' || !safeId(e.asset)) throw Error('Invalid shared link: ' + f.name);
+      if (e.registry === s.reg && e.archive === s.arc) links.set(e.job,e.asset);
+    }
+    return links;
+  }
+  async function writeSharedLink(s, job, asset) {
+    if (!authenticated() || !s || !safeId(asset)) throw Error('Connect Google Drive first');
+    const uid = crypto.randomUUID(), boundary = 'theos_' + uid;
+    const metadata = {name:'THEOS_SHARED_LINK_' + uid + '.json',mimeType:'application/json',parents:[s.reg]};
+    const event = {schema:'theos-shared-link-v1',registry:s.reg,archive:s.arc,job,asset};
+    const body = '--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+JSON.stringify(metadata)+'\r\n--'+boundary+'\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify(event)+'\r\n--'+boundary+'--\r\n';
+    const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id', {
+      method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'multipart/related; boundary='+boundary},body,signal:AbortSignal.timeout(30000)});
+    if (res.status === 401) expireSession();
+    if (!res.ok) throw Error('Shared link not saved: Drive HTTP '+res.status+'; reconnect or check Registry write permission.');
+    const result = await res.json();
+    if (!result.id) throw Error('Drive did not confirm the shared link; refresh before retrying.');
+    return result.id;
   }
   async function verifyFolder(id, label) {
     try {
@@ -4223,7 +4287,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
   async function refresh() {
     if (busy || authPending) return;
     if (!token || Date.now() >= expiresAt) {
-      if (remote.size || index.list.length) clearOnline();
+      if (remote.size || index.list.length) expireSession();
       token = null;
       connected = false;
       updated = null;
@@ -4246,7 +4310,8 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       let [files, assets] = await Promise.all([listFolder(s.reg), listFolder(s.arc)]),
         fresh = new Map(),
         errs = [],
-        geoFiles = files.filter((x) => /\.(geojson|json)$/i.test(x.name));
+        geoFiles = files.filter((x) => /\.(geojson|json)$/i.test(x.name) && !isSharedLink(x));
+      const shared = await readSharedLinks(files, s);
       const diff = await fetchChanges(
         geoFiles,
         cache,
@@ -4271,12 +4336,16 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       cache = diff.cache;
       const selectedRemote = remote.has(focusId);
       stopScan();
-      manualLinks.clear();
       remote.clear();
       for (let [k, v] of fresh) remote.set(k, v);
       archive = assets;
       index = tiffIndex(assets);
-      updated = now();
+      for (const [job, id] of manualLinks) if (!remote.has(job) || !index.ids.has(id) || remote.get(job).props.archiveAsset === id) manualLinks.delete(job);
+      for (const [job, id] of shared) {
+        manualLinks.delete(job);
+        if (remote.has(job) && index.ids.has(id)) manualLinks.set(job, id);
+      }
+      updated = now(); cachedAt = updated;
       connected = true;
       overlap = null;
       lastMatches = [];
@@ -4323,6 +4392,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
               )
             : ''),
       );
+      persistCatalog();
     } catch (e) {
       updated = null;
       previewCache.clear();
@@ -4343,6 +4413,9 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     }
   }
   R('driveRefresh').onclick = R('catRefresh').onclick = refresh;
+  if (typeof window.setInterval === 'function') window.setInterval(() => {
+    if (authenticated() && !busy && !authPending && !R('chooser').open && !R('edit').open && document.querySelector('.tab[data-tab="catalog"]')?.classList.contains('active')) refresh();
+  }, 60000);
 
   R('regFiles').onchange = async () => {
     const errors = [],
@@ -4711,7 +4784,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     return Number.isFinite(rec.props.validAreaKm2) && rec.props.validAreaKm2 >= 0 ? rec.props.validAreaKm2 : null;
   }
 
-  // Window-only state. A disconnected account must never inherit a previous index.
+  // Cached metadata is offline only until folders are verified again; explicit disconnect purges it.
   let expiryTimer,
     cache = new Map(),
     index = tiffIndex([]),
@@ -4806,7 +4879,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       ' GeoTIFF  ·  ' +
       (isRecent()
         ? tr('Updated ', 'อัปเดต ') + formattedUTC(updated).slice(0, 19) + ' UTC'
-        : tr('Refresh to verify files', 'อัปเดตเพื่อตรวจสอบไฟล์'));
+        : cachedAt ? tr('Cached · reconnect to verify · ', 'ข้อมูลที่บันทึก · เชื่อมต่อเพื่อยืนยัน · ') + formattedUTC(cachedAt) : tr('Refresh to verify files', 'อัปเดตเพื่อตรวจสอบไฟล์'));
   }
   function stopScan() {
     clearTimeout(calcTimer);
@@ -5817,8 +5890,8 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
   }
   function getAsset(rec) {
     let result = resolveAsset(rec, index, manualLinks.get(rec.job));
-    if (!authenticated()) return { state: 'offline', choices: [] };
-    if (!updated) return { state: 'stale', choices: [] };
+    if (!authenticated()) return { ...result, state: 'offline' };
+    if (!updated) return { ...result, state: 'stale' };
     return result;
   }
   function assetMessage(a) {
@@ -5837,7 +5910,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     );
   }
   function downloadControls(row, a) {
-    if (!a.file) return;
+    if (!a.file || !authenticated() || !updated) return;
     const web = archivePortalUrl(a.file),
       direct = archivePortalUrl(a.file, true);
     function anchor(text, url, cls, ic) {
@@ -5913,7 +5986,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
         el(
           'small',
           'manual',
-          tr('Linked in this session · update Registry', 'จับคู่ในหน้านี้แล้ว · ยังต้องอัปเดต Registry'),
+          tr('Link saved locally · update Registry', 'จับคู่ในหน้านี้แล้ว · ยังต้องอัปเดต Registry'),
         ),
       );
     downloadControls(actions, a);
@@ -5957,7 +6030,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
       q = R('catSearch').value.trim().toLowerCase();
     grid.replaceChildren();
     let entries = raw
-      ? authenticated() && updated
+      ? cachedAt
         ? index.list
             .filter((f) => [f.name, f.id].join(' ').toLowerCase().includes(q))
             .map((file) => [
@@ -5965,7 +6038,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
               {
                 file,
                 state:
-                  file.capabilities?.canDownload === true
+                  !authenticated() || !updated ? 'offline' : file.capabilities?.canDownload === true
                     ? 'ready'
                     : file.capabilities?.canDownload === false
                       ? 'restricted'
@@ -6092,26 +6165,22 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
     renderPick();
   };
   R('pickFolder').onclick = () => folderOpen('arc');
-  R('saveLink').onclick = () => {
-    if (!linkChoice) return;
+  R('saveLink').onclick = async () => {
+    if (!linkChoice || busy) return;
     const { rec, id } = linkChoice;
-    if (!authenticated() || !updated || !index.ids.has(id))
-      return (R('pickMsg').textContent = tr('Reconnect and refresh first.', 'เชื่อมต่อและอัปเดตข้อมูลอีกครั้ง'));
-    const props = { ...rec.props, jobId: rec.job, archiveAsset: id, updatedAt: now() };
-    const linked = {
-      type: 'FeatureCollection',
-      features: rec.features.map((f) => ({ ...f, properties: { ...f.properties, ...props } })),
-    };
-    jsonDownload(linked, safeName(rec.job));
-    manualLinks.set(rec.job, id);
-    if (focusId === rec.job) R('regAsset').value = id;
-    R('chooser').close();
-    linkChoice = null;
-    renderCatalog();
-    R('catSync').textContent = tr(
-      'Linked for this session. Upload the new GeoJSON to Registry and refresh. Preserve files containing other jobs.',
-      'จับคู่ในหน้านี้แล้ว อัปโหลด GeoJSON ของงานนี้แยกใน Registry แล้วอัปเดต อย่าทับไฟล์รวมหลายงาน',
-    );
+    if (!authenticated() || !updated || !index.ids.has(id) || !remote.has(rec.job))
+      return (R('pickMsg').textContent = tr('Reconnect, refresh and select a registered job first.', 'เชื่อมต่อ อัปเดต และเลือกงานใน Registry ก่อน'));
+    busy = true; lockDrive(true); R('saveLink').disabled = true;
+    try {
+      await writeSharedLink(activeSettings, rec.job, id);
+      manualLinks.set(rec.job, id);
+      persistCatalog();
+      if (focusId === rec.job) R('regAsset').value = id;
+      R('chooser').close(); linkChoice = null; renderCatalog();
+      R('catSync').textContent = tr('Shared link saved to Registry. Other users can refresh Catalog.', 'บันทึก Link กลางแล้ว ผู้ใช้อื่นกดอัปเดต Catalog ได้');
+    } catch (e) {
+      R('pickMsg').textContent = e.message;
+    } finally { busy = false; lockDrive(false); R('saveLink').disabled = !linkChoice?.id; }
   };
   R('catJobs').onclick = () => {
     catMode = 'jobs';
@@ -6774,6 +6843,7 @@ const WORLD_PLACES = [["Vatican City",0.5345927,0.3715783,8,832],["San Marino",0
   for (let tab of document.querySelectorAll?.('.tab') || [])
     if (tab.dataset.tab !== 'catalog') tab.addEventListener('click', releasePreviews);
   newJob();
+  restoreCatalog();
   renderRegistry();
   R('driveSetup').open = true;
   driveState(

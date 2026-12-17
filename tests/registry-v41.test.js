@@ -19,28 +19,31 @@ test('filename metadata is explicit and unverified; never invent acquisition dat
  assert.equal(p.acquisitionTime,'2024-01-22T10:20:43.000Z');assert.equal(p.sceneId,'IMG_T2V_20240122102043_ORTHO_PMS_32');assert.equal(p.satellite,'THEOS-2');assert.equal(p.metadataVerified,false);
  assert.equal(cropMetadata('unknown.tif','SR-id','now').acquisitionTime,null);assert.equal(cropMetadata('IMG_T2V_20240230010101_test.tif','id','now').acquisitionTime,null);
 });
-function fixture(protocol='https:',stored=null,usePrefill=false){
+function fixture(protocol='https:',stored=null,usePrefill=false,snapshot=null){
  const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
  class El {
   constructor(tag='div'){this.tag=tag;this.children=[];this.style={};this.dataset={};this.value='';this.textContent='';this.disabled=false;this.hidden=true;this.events={};this.attrs={};this.clientWidth=800;this.clientHeight=620}
   closest(){return this} setAttribute(k,v){this.attrs[k]=String(v)} append(...x){this.children.push(...x)} replaceChildren(...x){this.children=x} addEventListener(k,fn){(this.events[k]??=[]).push(fn)} querySelectorAll(){return []} click(){this.onclick?.();for(let fn of this.events.click||[])fn()} get parentElement(){return this}
  }
  const elements=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new El()]));
- const tabs={},storage=new Map(),downloads=[],requests=[];if(stored!==null)storage.set('theos-drive-v4',stored);
+ const tabs={},storage=new Map(),downloads=[],requests=[];if(stored!==null)storage.set('theos-drive-v4',stored);if(snapshot!==null)storage.set('theos-catalog-v511',snapshot);
  const $=id=>{assert.ok(elements[id],'Missing HTML ID: '+id);return elements[id]};
  const document={createElement:tag=>new El(tag),createElementNS:(ns,tag)=>new El(tag),querySelector:s=>tabs[s]??=(new El()),head:new El()};
- const mocks={folderError:false,empty:true,oauthError:null};
+ const mocks={folderError:false,empty:true,oauthError:null,expired:false,assets:[]};
  const google={accounts:{oauth2:{initTokenClient:opts=>({requestAccessToken:()=>{if(mocks.oauthError)opts.error_callback({type:mocks.oauthError});else opts.callback({access_token:'TEST_TOKEN',expires_in:3600})}}),revoke:()=>{}}}};
  const source={file:{name:'IMG_T2V_20240122102043_ORTHO_PMS_32.tif'},w:3,h:2,n:1,fd:{ModelPixelScale:[2,3,0],ModelTiepoint:[0,0,0,500000,1500000,0]},geo:{GTModelTypeGeoKey:1,ProjectedCSTypeGeoKey:32647},im:{getGDALNoData:()=>9,readRasters:async({window:[x,y,X,Y]})=>Uint16Array.from(Array.from({length:Y-y},(_,j)=>[0,9,1,2,9,3].slice((y+j)*3+x,(y+j)*3+X)).flat())}};
  for(let k of ['regSearch','regFrom','regTo','regFilter','catSearch','catFrom','catTo','regScene','regDate'])$(k).value='';
  $('cropShape').value='rect';$('catQC').value='all';$('driveClient').value='123-abcd.apps.googleusercontent.com';$('driveRegistry').value='https://drive.google.com/drive/folders/REGISTRY012345';$('driveArchive').value='ARCHIVE012345';
- const ctx=vm.createContext({...geo,...archive,ico,$,document,window:{google},google,location:{protocol,hostname:'usefulspace.github.io',origin:'https://usefulspace.github.io'},localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},tr:(e,h)=>e,esc:String,stat:(k,v)=>k+': '+v+';',fmt:String,URL,URLSearchParams,Blob,AbortSignal,folderId,validClientId,cropMetadata,DEFAULT_DRIVE_SETTINGS,initialDriveSettings,scanValid,makeFootprint,download:(b,n)=>downloads.push([b,n]),now:()=>new Date().toISOString(),r:source,baseCanvas:{},shape:null,coords:()=>[0,0,3,2],exporting:false,draw:()=>{},setTimeout,clearTimeout,requestAnimationFrame:fn=>setTimeout(fn,0),crypto:{randomUUID:()=> 'test-unique-job'},fetch:async u=>{
+ const ctx=vm.createContext({...geo,...archive,ico,$,document,window:{google},google,location:{protocol,hostname:'usefulspace.github.io',origin:'https://usefulspace.github.io'},localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},tr:(e,h)=>e,esc:String,stat:(k,v)=>k+': '+v+';',fmt:String,URL,URLSearchParams,Blob,AbortSignal,folderId,validClientId,cropMetadata,DEFAULT_DRIVE_SETTINGS,initialDriveSettings,scanValid,makeFootprint,download:(b,n)=>downloads.push([b,n]),now:()=>new Date().toISOString(),r:source,baseCanvas:{},shape:null,coords:()=>[0,0,3,2],exporting:false,draw:()=>{},setTimeout,clearTimeout,requestAnimationFrame:fn=>setTimeout(fn,0),crypto:{randomUUID:()=> 'test-unique-job'},fetch:async (u,opts)=>{
   const url=new URL(u);requests.push(url);
+  if(opts?.method==='POST'){ if(mocks.writeError)return new Response('{}',{status:403}); mocks.upload=opts.body; return new Response(JSON.stringify({id:'EVENT0123456'})); }
+  if(mocks.events?.[url.pathname.split('/').pop()])return new Response(JSON.stringify(mocks.events[url.pathname.split('/').pop()]));
+  if(mocks.expired)return new Response('{}',{status:401});
   if(mocks.folderError&&url.pathname.endsWith('REGISTRY012345'))return new Response(JSON.stringify({error:{status:'NOT_FOUND'}}),{status:404});
-  if(url.pathname.endsWith('/files'))return new Response(JSON.stringify({files:[]}));
+  if(url.pathname.endsWith('/files'))return new Response(JSON.stringify({files:url.searchParams.get('q')?.includes('ARCHIVE012345')?mocks.assets:[]}));
   return new Response(JSON.stringify({id:'ok',name:url.pathname.endsWith('REGISTRY012345')?'Registry folder':'Archive folder',mimeType:'application/vnd.google-apps.folder',trashed:false}));
  }});
- vm.runInContext(worldCode+'\n'+code,ctx);
+ vm.runInContext(worldCode+'\n'+code.replace(/\}\)\(\);\s*$/, 'globalThis.sharedTest={readSharedLinks,writeSharedLink};})();'),ctx);
  if(usePrefill)return {$,tabs,storage,downloads,requests,mocks,ctx};
  $('driveClient').value='123-abcd.apps.googleusercontent.com';$('driveRegistry').value='https://drive.google.com/drive/folders/REGISTRY012345';$('driveArchive').value='ARCHIVE012345';
  return {$,tabs,storage,downloads,requests,mocks,ctx};
@@ -96,4 +99,29 @@ test('corrupt, incomplete, duplicate and inaccessible storage fall back to defau
   assert.deepEqual(initialDriveSettings({getItem:()=>value}),DEFAULT_DRIVE_SETTINGS);
  }
  assert.deepEqual(initialDriveSettings({getItem:()=>{throw Error('storage denied')}}),DEFAULT_DRIVE_SETTINGS);
+});
+
+test('Save links without OAuth; cached archive survives reload and HTTP 401; explicit disconnect purges cache',async()=>{
+ const f=fixture();f.$('driveSaveOnly').onclick();assert.equal(f.requests.length,0);assert.ok(f.storage.has('theos-drive-v4'));
+ f.mocks.assets=[{id:'FILE012345678',name:'sample.tif',capabilities:{canDownload:true}}];
+ await f.$('driveConnect').onclick();await until(()=>f.$('driveState').dataset.state==='ok');
+ const key='theos-catalog-v511',saved=f.storage.get(key);assert.ok(saved);assert.ok(!saved.includes('TEST_TOKEN'));
+ const g=fixture('https:',f.storage.get('theos-drive-v4'),true,saved);g.$('catRaw').onclick();assert.match(g.$('catStatus').textContent,/1 files/);assert.match(g.$('catStatus').textContent,/0 downloadable/);assert.equal(g.requests.length,0);
+ f.mocks.expired=true;await f.$('driveRefresh').onclick();f.$('catRaw').onclick();assert.match(f.$('catStatus').textContent,/1 files/);assert.match(f.$('catStatus').textContent,/0 downloadable/);assert.equal(f.storage.get(key),saved);
+ f.$('driveDisconnect').onclick();assert.equal(f.storage.has(key),false);assert.ok(f.storage.has('theos-drive-v4'));
+});
+
+test('shared link upload and independent reader, deterministic concurrent ordering and write denial',async()=>{
+ const a=fixture(),b=fixture();
+ for(const f of [a,b]){await f.$('driveConnect').onclick();await until(()=>f.$('driveState').dataset.state==='ok');}
+ const settings={reg:'REGISTRY012345',arc:'ARCHIVE012345'};
+ await a.ctx.sharedTest.writeSharedLink(settings,'job-1','FILE012345678');
+ assert.match(a.mocks.upload,/THEOS_SHARED_LINK_/);assert.match(a.mocks.upload,/REGISTRY012345/);
+ const event=JSON.parse(a.mocks.upload.split('Content-Type: application/json\r\n\r\n')[1].split('\r\n')[0]);
+ b.mocks.events={EVENT0123456:event,EVENT0123457:{...event,asset:'FILE987654321'}};
+ const files=[{id:'EVENT0123457',name:'THEOS_SHARED_LINK_b.json',createdTime:'2026-12-18T01:00:01Z'},{id:'EVENT0123456',name:'THEOS_SHARED_LINK_a.json',createdTime:'2026-12-18T01:00:00Z'}];
+ assert.equal((await b.ctx.sharedTest.readSharedLinks(files,settings)).get('job-1'),'FILE987654321');
+ assert.equal((await b.ctx.sharedTest.readSharedLinks(files.slice(1),settings)).get('job-1'),'FILE012345678');
+ assert.equal((await b.ctx.sharedTest.readSharedLinks(files,{...settings,arc:'OTHER0123456'})).size,0);
+ a.mocks.writeError=true;await assert.rejects(a.ctx.sharedTest.writeSharedLink(settings,'job-1','FILE012345678'),/403/);
 });
